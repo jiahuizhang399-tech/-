@@ -273,11 +273,16 @@ function parseMemoExpenseText(text) {
 }
 
 function memoLineDate(line) {
-  const full = String(line || "").match(/(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
+  const text = String(line || "");
+  const full = text.match(/(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
   if (full) return normalizeDateParts(Number(full[1]), Number(full[2]), Number(full[3]));
-  const short = String(line || "").match(/(\d{1,2})\s*月\s*(\d{1,2})(?:\s*[-至到~～]\s*\d{1,2})?\s*(?:日|号)?/);
-  if (!short) return "";
-  return normalizeDateParts(new Date().getFullYear(), Number(short[1]), Number(short[2]));
+  const iso = text.match(/(20\d{2})[./-](\d{1,2})[./-](\d{1,2})/);
+  if (iso) return normalizeDateParts(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+  const short = text.match(/(\d{1,2})\s*月\s*(\d{1,2})(?:\s*[-至到~～]\s*\d{1,2})?\s*(?:日|号)?/);
+  if (short) return normalizeDateParts(new Date().getFullYear(), Number(short[1]), Number(short[2]));
+  const md = text.match(/(?:^|\s)(\d{1,2})[./-](\d{1,2})(?:\s|$)/);
+  if (md) return normalizeDateParts(new Date().getFullYear(), Number(md[1]), Number(md[2]));
+  return "";
 }
 
 function memoLineAmount(line) {
@@ -292,7 +297,9 @@ function memoLineAmount(line) {
 
 function memoLineDescription(line) {
   return cleanProductName(String(line || "")
+    .replace(/^\s*20\d{2}[./-]\d{1,2}[./-]\d{1,2}\s*/, "")
     .replace(/^\s*(?:20\d{2}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}(?:\s*[-至到~～]\s*\d{1,2})?\s*(?:日|号)?\s*(?:两天|一天)?\s*/i, "")
+    .replace(/^\s*\d{1,2}[./-]\d{1,2}\s*/, "")
     .replace(/\d+(?:\.\d+)?(?:\s*[+＋]\s*\d+(?:\.\d+)?)+/g, "")
     .replace(/(?:共计|合计|总计)\s*[:：]?\s*\d+(?:\.\d{1,2})?\s*元?/gi, "")
     .replace(/\d+(?:\.\d{1,2})?\s*元.*$/i, "")

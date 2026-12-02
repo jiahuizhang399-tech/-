@@ -46,7 +46,7 @@
   <script defer src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <style>.invoice-files{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;max-width:100%}.invoice-files .invoice-file{display:block;width:100%;max-width:100%;height:auto!important;min-height:18px!important;max-height:none!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}</style>
-  <script defer src="app.js?v=local-v2-rapidocr-53"></script>
+  <script defer src="app.js?v=local-v2-rapidocr-54"></script>
 </head>
 <body>
   <main class="shell">
@@ -75,7 +75,7 @@
       <div class="memo-import-dialog" id="memoImportDialog" hidden>
         <section class="memo-import-card" role="dialog" aria-modal="true" aria-labelledby="memoImportTitle">
           <h2 id="memoImportTitle">粘贴备忘录费用文字</h2>
-          <p>每笔费用单独一行。系统会识别日期、金额、说明和费用类别；“共计/合计”行仅用于校验。</p>
+          <p>每笔费用单独一行。日期可用 2026-11-01、2026/11/01 或 11月1日，行末写金额；“共计/合计”行仅用于校验。</p>
           <textarea id="memoTextInput" placeholder="例如：&#10;8月25日早餐10个人200元&#10;8月25日产品车充电31.6元&#10;共计231.6元"></textarea>
           <div class="memo-import-actions"><button type="button" id="memoCancelBtn">取消</button><button type="button" class="primary" id="memoImportBtn">识别并导入</button></div>
         </section>
