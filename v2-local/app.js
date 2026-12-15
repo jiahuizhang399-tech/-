@@ -302,7 +302,7 @@ function memoLineDescription(line) {
     .replace(/^\s*\d{1,2}[./-]\d{1,2}\s*/, "")
     .replace(/\d+(?:\.\d+)?(?:\s*[+＋]\s*\d+(?:\.\d+)?)+/g, "")
     .replace(/(?:共计|合计|总计)\s*[:：]?\s*\d+(?:\.\d{1,2})?\s*元?/gi, "")
-    .replace(/\d+(?:\.\d{1,2})?\s*元.*$/i, "")
+    .replace(/\d+(?:\.\d{1,2})?\s*元.*$/i, "")    .replace(/\s+\d+(?:\.\d{1,2})?\s*$/, "")
     .replace(/\s+/g, " "));
 }
 
