@@ -25,11 +25,36 @@ let manualSortActive = false;
 let detailSearchKeyword = "";
 let refreshingWechatPreview = false;
 let wechatLongOcrRunning = false;
+const APP_VERSION = "local-v2-rapidocr-56";
+const legacyDraftKey = draftKey;
+const batchDraftPrefix = "reimbursement-draft-v2:batch:";
+const batchRegistryKey = "reimbursement-batch-registry-v1";
+const originTabStorageKey = "reimbursement-origin-tab-v1";
+let currentBatchId = "";
+let currentBatchLabel = "";
+let batchReady = true;
+let batchLinkExplicit = false;
+let originTabId = "";
+let pendingBatchImport = null;
+let batchVerifiedInfo = null;
+let batchPreviewRun = 0;
+const myTabId = (() => { try { let id = sessionStorage.getItem("reimbursement-tab-id"); if (!id) { id = crypto.randomUUID(); sessionStorage.setItem("reimbursement-tab-id", id); } return id; } catch { return "tab-" + Math.random().toString(36).slice(2); } })();
+const tabChannel = (() => { try { return new BroadcastChannel("reimbursement-tabs-v1"); } catch { return null; } })();
+if (tabChannel) tabChannel.onmessage = (event) => {
+  const data = event.data || {};
+  if (data.type === "focus-tab" && data.target === myTabId) {
+    try { window.focus(); } catch {}
+    document.body.classList.add("tab-focused-flash");
+    setTimeout(() => document.body.classList.remove("tab-focused-flash"), 1200);
+  }
+};
+document.body.dataset.appVersion = APP_VERSION;
 const $ = (selector) => document.querySelector(selector);
 const fileInput = $("#fileInput");
 const dropZone = $("#dropZone");
 const memoPasteBtn = $("#memoPasteBtn");
 const memoImportDialog = $("#memoImportDialog");
+const batchImportDialog = $("#batchImportDialog");
 const memoTextInput = $("#memoTextInput");
 const memoImportBtn = $("#memoImportBtn");
 const memoCancelBtn = $("#memoCancelBtn");
@@ -105,6 +130,20 @@ $("#clearBtn").addEventListener("click", () => {
   setStatus("已清空，等待上传截图。");
   renderAll();
 });
+if (batchImportDialog) batchImportDialog.addEventListener("click", (event) => { if (event.target === batchImportDialog) closeBatchImportDialog(); });
+const batchJsonInputEl = $("#batchJsonInput");
+const batchOriginalsInputEl = $("#batchOriginalsInput");
+if (batchJsonInputEl) batchJsonInputEl.addEventListener("change", () => prepareBatchImportPreview());
+if (batchOriginalsInputEl) batchOriginalsInputEl.addEventListener("change", () => prepareBatchImportPreview());
+$("#batchImportBtn")?.addEventListener("click", openBatchImportDialog);
+$("#batchImportCancelBtn")?.addEventListener("click", closeBatchImportDialog);
+$("#batchImportCommitBtn")?.addEventListener("click", commitBatchImport);
+$("#batchSwitchSelect")?.addEventListener("change", (event) => switchBatch(event.target.value));
+$("#copyBatchLinkBtn")?.addEventListener("click", copyBatchLink);
+$("#newBatchBtn")?.addEventListener("click", createNewBatch);
+$("#focusOriginBtn")?.addEventListener("click", () => { const origin = focusOriginalTab(); setStatus(origin ? "已请求聚焦原标签页；如原标签页已关闭，将停留在当前页。" : "已聚焦当前标签页（未记录到其他原标签页）。"); });
+$("#batchMissingNewBtn")?.addEventListener("click", createNewBatch);
+$("#batchMissingMainBtn")?.addEventListener("click", () => { location.href = buildBatchUrl("main"); });
 $("#exportCsvBtn").addEventListener("click", exportCsv);
 $("#exportXlsxBtn").addEventListener("click", exportXlsx);
 $("#exportScreenshotsBtn").addEventListener("click", exportScreenshotsDoc);
@@ -118,7 +157,7 @@ textViewer.addEventListener("click", (event) => { if (event.target === textViewe
 pdfViewer.addEventListener("click", (event) => { if (event.target === pdfViewer) closePdfViewer(); });
 document.addEventListener("keydown", (event) => { if (event.key === "Escape") { closeImageViewer(); closeTextViewer(); closePdfViewer(); } });
 window.addEventListener("beforeunload", (event) => { if (suppressBeforeUnload || !dirty || !hasDraftableData()) return; event.preventDefault(); event.returnValue = ""; });
-restoreDraft(false);
+initBatchStateAndRestore();
 setTimeout(resumeWechatLongOcrIfNeeded, 600);
 
 function injectDragSortStyles() {
@@ -2312,19 +2351,26 @@ function addInvoiceToItem(item, file, amount = "") { const fileName = normalized
 function revokeInvoiceUrl(item) { for (const entry of invoiceEntries(item)) if (entry.url) URL.revokeObjectURL(entry.url); if (item.invoiceFileUrl && !invoiceEntries(item).some((entry) => entry.url === item.invoiceFileUrl)) URL.revokeObjectURL(item.invoiceFileUrl); }
 
 function renderAll() { ensureSortOrder(); renderTable(); renderSummary(); renderReportPreview(); }
-function markDirtyAndSave() { if (restoringDraft) return; dirty = true; saveDraft(false); }
+function markDirtyAndSave() { if (restoringDraft || !batchReady) return; dirty = true; batchVerifiedInfo = null; saveDraft(false); }
 function hasDraftableData() { return items.length || $("#projectInput").value.trim() || $("#personInput").value.trim(); }
-function draftPayload() { return { version: 2, savedAt: new Date().toISOString(), project: $("#projectInput").value, person: $("#personInput").value, manualSortActive, items: items.map(serializeItemForDraft) }; }
-function serializeItemForDraft(item) { return { id: item.id, sortOrder: item.sortOrder || 0, fileName: item.fileName, imageUrl: isDataUrl(item.imageUrl) ? item.imageUrl : "", screenshotPreviewUrl: isDataUrl(item.screenshotPreviewUrl) ? item.screenshotPreviewUrl : "", rawText: item.rawText, date: item.date, category: item.category, type: item.type, amount: item.amount, screenshotAmount: item.screenshotAmount, description: item.description, invoiceFileName: item.invoiceFileName, invoiceFileNames: invoiceEntries(item).map((entry) => entry.name).filter(Boolean), invoiceAmount: item.invoiceAmount, invoiceAmounts: invoiceEntries(item).map((entry) => entry.amount).filter(Boolean), invoiceLink: item.invoiceLink, invoice: item.invoice, source: item.source || "" }; }
-async function persistDraftWithoutSync() { if (restoringDraft) return; dirty = true; try { if (!hasDraftableData()) await removeDraftPayload(); else await saveDraftPayload(draftPayload()); } catch (error) { console.error(error); } }
-async function saveDraft(showStatus) { try { syncTableControlsToItems(); if (!hasDraftableData()) await removeDraftPayload(); else await saveDraftPayload(draftPayload()); if (showStatus) setStatus("已保存当前状态到本机浏览器 IndexedDB。刷新后会自动恢复。"); } catch (error) { console.error(error); if (showStatus) setStatus("保存失败：浏览器 IndexedDB 不可用或存储空间不足。可先导出文件备份。禁用无痕模式后通常可恢复。"); } }
-async function restoreDraft(showStatus) { let draft = null; try { draft = await loadDraftPayload(); } catch (error) { console.error(error); if (showStatus) setStatus("草稿读取失败，可能浏览器禁用了本地数据库。"); renderAll(); return; } if (!draft) { if (showStatus) setStatus("没有可恢复的草稿。"); renderAll(); return; } try { restoringDraft = true; items.forEach(revokeInvoiceUrl); $("#projectInput").value = draft.project || ""; $("#personInput").value = draft.person || ""; manualSortActive = !!draft.manualSortActive; items = (draft.items || []).map(restoreDraftItem); dirty = false; renderAll(); if (showStatus) setStatus(`已恢复本机草稿${draft.savedAt ? `（保存于 ${formatDraftTime(draft.savedAt)}）` : ""}。PDF 原文件需重新上传后才能合并导出。`); else setStatus(`已自动恢复上次草稿${draft.savedAt ? `（${formatDraftTime(draft.savedAt)}）` : ""}。PDF 原文件需重新上传后才能合并导出。`); setTimeout(tryReconnectInvoiceFolderOnRestore, 300); } catch (error) { console.error(error); if (showStatus) setStatus("草稿恢复失败，可能已损坏。可清空草稿后重新上传。"); } finally { restoringDraft = false; } }
-function restoreDraftItem(item) { const names = Array.isArray(item.invoiceFileNames) && item.invoiceFileNames.length ? item.invoiceFileNames : (item.invoiceFileName ? String(item.invoiceFileName).split("、") : []); const amounts = Array.isArray(item.invoiceAmounts) && item.invoiceAmounts.length ? item.invoiceAmounts : (item.invoiceAmount ? String(item.invoiceAmount).split("、") : []); return { id: item.id || crypto.randomUUID(), sortOrder: Number(item.sortOrder || 0), fileName: item.fileName || "已恢复截图", imageUrl: item.imageUrl || "", screenshotPreviewUrl: item.screenshotPreviewUrl || item.imageUrl || "", rawText: item.rawText || "由本机草稿恢复。", date: item.date || "", category: categories.includes(item.category) ? item.category : "其他费用", type: item.type || "其他费用", amount: item.amount || "", screenshotAmount: item.screenshotAmount || "", description: item.description || "", invoiceFile: null, invoiceFiles: names.map((name, index) => ({ file: null, name, url: "", amount: amounts[index] || "" })), invoiceFileName: names.join("、"), invoiceFileUrl: "", invoiceLink: item.invoiceLink || "", invoiceAmount: amounts.join("、"), invoice: item.invoice || "待补", source: item.source || "" }; }
+function draftPayload() { return { version: 2, savedAt: new Date().toISOString(), batchId: currentBatchId || "", batchLabel: currentBatchLabel || "", project: $("#projectInput").value, person: $("#personInput").value, manualSortActive, items: items.map(serializeItemForDraft) }; }
+function serializeItemForDraft(item) { return { id: item.id, sortOrder: item.sortOrder || 0, fileName: item.fileName, imageUrl: isDataUrl(item.imageUrl) ? item.imageUrl : "", screenshotPreviewUrl: isDataUrl(item.screenshotPreviewUrl) ? item.screenshotPreviewUrl : "", rawText: item.rawText, date: item.date, category: item.category, type: item.type, amount: item.amount, screenshotAmount: item.screenshotAmount, description: item.description, invoiceFileName: item.invoiceFileName, invoiceFileNames: invoiceEntries(item).map((entry) => entry.name).filter(Boolean), invoiceAmount: item.invoiceAmount, invoiceAmounts: invoiceEntries(item).map((entry) => entry.amount).filter(Boolean), invoiceLink: item.invoiceLink, invoice: item.invoice, source: item.source || "", paidAmount: item.paidAmount || "", refundAmount: item.refundAmount || "" }; }
+async function persistDraftWithoutSync() { if (restoringDraft || !batchReady) return; dirty = true; batchVerifiedInfo = null; try { if (!hasDraftableData()) await removeDraftPayload(); else await saveDraftPayload(draftPayload()); } catch (error) { console.error(error); } }
+async function saveDraft(showStatus) { if (!batchReady) { if (showStatus) setStatus("当前批次未成功定位，不能写入草稿。"); return; } try { syncTableControlsToItems(); if (!hasDraftableData()) await removeDraftPayload(); else await saveDraftPayload(draftPayload()); if (showStatus) setStatus("已保存当前状态到本机浏览器 IndexedDB。刷新后会自动恢复。"); } catch (error) { console.error(error); if (showStatus) setStatus("保存失败：浏览器 IndexedDB 不可用或存储空间不足。可先导出文件备份。禁用无痕模式后通常可恢复。"); } }
+async function restoreDraft(showStatus) { let draft = null; try { draft = await loadDraftPayload(); } catch (error) { console.error(error); if (showStatus) setStatus("草稿读取失败，可能浏览器禁用了本地数据库。"); renderAll(); return; } if (!draft) { if (showStatus) setStatus("没有可恢复的草稿。"); else if (batchLinkExplicit) return showBatchMissing("当前链接对应的批次尚未保存内容"); renderAll(); renderBatchToolbar(); return; } await applyDraftToPage(draft, showStatus, false); }
+async function applyDraftToPage(draft, showStatus, fromDirectLink) { try { restoringDraft = true; items.forEach(revokeInvoiceUrl); $("#projectInput").value = draft.project || ""; $("#personInput").value = draft.person || ""; manualSortActive = !!draft.manualSortActive; currentBatchLabel = draft.batchLabel || currentBatchLabel || ""; items = (draft.items || []).map(restoreDraftItem); dirty = false; batchReady = true; renderAll(); if (showStatus) setStatus(`已恢复本机草稿${draft.savedAt ? `（保存于 ${formatDraftTime(draft.savedAt)}）` : ""}。PDF 原文件需重新上传后才能合并导出。`); else setStatus(batchLinkExplicit ? `已按批次定位并回读验证本机草稿${draft.savedAt ? `（保存于 ${formatDraftTime(draft.savedAt)}）` : ""}。PDF 原文件需重传或重连文件夹后才能预览。` : `已自动恢复上次草稿${draft.savedAt ? `（${formatDraftTime(draft.savedAt)}）` : ""}。PDF 原文件需重新上传后才能合并导出。`); const check = await verifySavedPayload(draft, currentBatchId); batchVerifiedInfo = check.ok ? check : null; if (fromDirectLink) renderBatchToolbar(check.ok ? "已按批次定位并回读验证" : "已加载但回读校验异常"); else renderBatchToolbar(); setTimeout(tryReconnectInvoiceFolderOnRestore, 300); } catch (error) { console.error(error); if (showStatus) setStatus("草稿恢复失败，可能已损坏。可清空草稿后重新上传。"); } finally { restoringDraft = false; } }
+function restoreDraftItem(item) { const names = Array.isArray(item.invoiceFileNames) && item.invoiceFileNames.length ? item.invoiceFileNames : (item.invoiceFileName ? String(item.invoiceFileName).split("、") : []); const amounts = Array.isArray(item.invoiceAmounts) && item.invoiceAmounts.length ? item.invoiceAmounts : (item.invoiceAmount ? String(item.invoiceAmount).split("、") : []); return { id: item.id || crypto.randomUUID(), sortOrder: Number(item.sortOrder || 0), fileName: item.fileName || "已恢复截图", imageUrl: item.imageUrl || "", screenshotPreviewUrl: item.screenshotPreviewUrl || item.imageUrl || "", rawText: item.rawText || "由本机草稿恢复。", date: item.date || "", category: categories.includes(item.category) ? item.category : "其他费用", type: item.type || "其他费用", amount: item.amount || "", screenshotAmount: item.screenshotAmount || "", description: item.description || "", invoiceFile: null, invoiceFiles: names.map((name, index) => ({ file: null, name, url: "", amount: amounts[index] || "" })), invoiceFileName: names.join("、"), invoiceFileUrl: "", invoiceLink: item.invoiceLink || "", invoiceAmount: amounts.join("、"), invoice: item.invoice || "待补", source: item.source || "", paidAmount: item.paidAmount || "", refundAmount: item.refundAmount || "" }; }
 function syncTableControlsToItems() { tableBody.querySelectorAll("[data-id][data-field]").forEach((control) => { const item = items.find((entry) => entry.id === control.dataset.id); if (item) item[control.dataset.field] = control.value; }); }
-async function clearDraft() { const draft = await loadDraftPayload().catch(() => null); if (!draft) return setStatus("当前没有已保存的草稿。"); if (!confirm("确认清空本机保存的草稿吗？当前页面数据不会被删除。")) return; await removeDraftPayload(); dirty = false; setStatus("已清空本机草稿。当前页面数据仍保留。"); }
+async function clearDraft() { if (!batchReady) return setStatus("当前批次未成功定位，不能操作草稿。"); const draft = await loadDraftPayload().catch(() => null); if (!draft) return setStatus("当前批次没有已保存的草稿。"); if (!confirm(currentBatchId ? "确认清空当前独立批次的草稿吗？主草稿和其他批次不受影响。" : "确认清空本机保存的主草稿吗？当前页面数据不会被删除。")) return; await removeDraftPayload(); dirty = false; batchVerifiedInfo = null; setStatus(currentBatchId ? "已清空当前独立批次的草稿。其他批次不受影响。" : "已清空本机主草稿。当前页面数据仍保留。"); renderBatchToolbar(); }
 function openDraftDb() { if (!window.indexedDB) return Promise.reject(new Error("IndexedDB unavailable")); if (draftDbPromise) return draftDbPromise; draftDbPromise = new Promise((resolve, reject) => { const request = indexedDB.open(draftDbName, 1); request.onupgradeneeded = () => request.result.createObjectStore(draftStoreName); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error || new Error("IndexedDB open failed")); }); return draftDbPromise; }
 async function draftStore(mode, action) { const db = await openDraftDb(); return new Promise((resolve, reject) => { const tx = db.transaction(draftStoreName, mode); const store = tx.objectStore(draftStoreName); const request = action(store); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error || new Error("IndexedDB request failed")); tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed")); }); }
-async function saveDraftPayload(payload) { await draftStore("readwrite", (store) => store.put(payload, draftKey)); try { localStorage.removeItem(draftKey); } catch {} }
+function activeDraftKey() { return currentBatchId ? batchDraftPrefix + currentBatchId : legacyDraftKey; }
+async function putDraftToKey(key, payload) { await draftStore("readwrite", (store) => store.put(payload, key)); }
+async function deleteDraftKey(key) { await draftStore("readwrite", (store) => store.delete(key)); try { localStorage.removeItem(key); } catch {} }
+async function getDraftFromKey(key, allowLocalFallback) { let draft = null; try { draft = await draftStore("readonly", (store) => store.get(key)); } catch (error) { console.warn("IndexedDB 草稿读取失败。", error); } if (draft) return draft; if (!allowLocalFallback) return null; let raw = ""; try { raw = localStorage.getItem(key) || ""; } catch {} if (!raw) return null; draft = JSON.parse(raw); try { await putDraftToKey(key, draft); localStorage.removeItem(key); } catch (error) { console.warn("旧草稿迁移到 IndexedDB 失败。", error); } return draft; }
+async function saveDraftPayload(payload) { const key = activeDraftKey(); if (currentBatchId) { payload.batchId = currentBatchId; payload.batchLabel = currentBatchLabel || ""; } await putDraftToKey(key, payload); if (!currentBatchId) { try { localStorage.removeItem(draftKey); } catch {} } else { registerBatchInRegistry(currentBatchId, payload); } }
+async function loadDraftPayload() { const key = activeDraftKey(); let draft = null; try { draft = await getDraftFromKey(key, !currentBatchId); } catch (error) { console.warn("草稿读取失败。", error); } if (!draft) return null; if (currentBatchId && draft.batchId && draft.batchId !== currentBatchId) return null; return draft; }
+async function removeDraftPayload() { const key = activeDraftKey(); try { await deleteDraftKey(key); } catch (error) { console.warn("IndexedDB 草稿删除失败。", error); } if (currentBatchId) { const list = loadBatchRegistry().filter((entry) => entry.id !== currentBatchId); saveBatchRegistry(list); } }
 async function loadDraftPayload() { let draft = null; try { draft = await draftStore("readonly", (store) => store.get(draftKey)); } catch (error) { console.warn("IndexedDB 草稿读取失败，尝试旧 localStorage。", error); } if (draft) return draft; let raw = ""; try { raw = localStorage.getItem(draftKey) || ""; } catch {} if (!raw) return null; draft = JSON.parse(raw); try { await saveDraftPayload(draft); localStorage.removeItem(draftKey); } catch (error) { console.warn("旧草稿迁移到 IndexedDB 失败。", error); } return draft; }
 async function removeDraftPayload() { try { await draftStore("readwrite", (store) => store.delete(draftKey)); } catch (error) { console.warn("IndexedDB 草稿删除失败。", error); } try { localStorage.removeItem(draftKey); } catch {} }
 async function saveDraftMeta(key, value) { await draftStore("readwrite", (store) => store.put(value, key)); }
@@ -2338,6 +2384,186 @@ function collectMissingInvoiceNames() { const names = new Set(); for (const item
 async function collectPdfFiles(dirHandle, files, depth) { if (depth > 3 || !dirHandle?.values) return; for await (const handle of dirHandle.values()) { if (handle.kind === "file" && /\.pdf$/i.test(handle.name)) { files.set(normalizedInvoiceName(handle.name), await handle.getFile()); } else if (handle.kind === "directory") { await collectPdfFiles(handle, files, depth + 1); } } }
 function isDataUrl(value) { return /^data:image\//.test(String(value || "")); }
 function formatDraftTime(value) { const date = new Date(value); return Number.isFinite(date.getTime()) ? date.toLocaleString("zh-CN", { hour12: false }) : value; }
+function newBatchId() { return "b" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+function buildBatchUrl(batchId) { return `${location.origin}${location.pathname}?batch=${encodeURIComponent(batchId || "main")}`; }
+function loadBatchRegistry() { try { const list = JSON.parse(localStorage.getItem(batchRegistryKey) || "[]"); return Array.isArray(list) ? list.filter((entry) => entry && typeof entry.id === "string") : []; } catch { return []; } }
+function saveBatchRegistry(list) { try { localStorage.setItem(batchRegistryKey, JSON.stringify(list.slice(0, 40))); } catch {} }
+function registerBatchInRegistry(id, payload) { const list = loadBatchRegistry().filter((entry) => entry.id !== id); const rows = payload.items || []; const total = rows.reduce((sum, item) => sum + Number(item.amount || 0), 0); list.unshift({ id, label: payload.batchLabel || currentBatchLabel || "独立批次", count: rows.length, total: Number(total.toFixed(2)), savedAt: payload.savedAt || new Date().toISOString(), updatedAt: Date.now() }); saveBatchRegistry(list); }
+function draftDigest(payload) { return (payload.items || []).map((item) => [item.id || "", item.date || "", Number(item.amount || 0).toFixed(2), item.category || "", item.type || "", item.description || "", item.invoiceFileName || "", item.invoiceAmount || "", item.fileName || ""].join("\u0001")).sort(); }
+async function verifySavedPayload(expected, batchId) { const key = batchId ? batchDraftPrefix + batchId : legacyDraftKey; let stored = null; try { stored = await draftStore("readonly", (store) => store.get(key)); } catch (error) { return { ok: false, reason: "IndexedDB 读取失败" }; } if (!stored) return { ok: false, reason: "未读到已保存记录" }; if ((stored.batchId || "") !== (batchId || "")) return { ok: false, reason: "批次标识不一致" }; const expectedDigest = draftDigest(expected); const storedDigest = draftDigest(stored); if (JSON.stringify(expectedDigest) !== JSON.stringify(storedDigest)) return { ok: false, reason: "明细/金额/发票映射不一致" }; const rows = stored.items || []; return { ok: true, batchId: batchId || "main", count: rows.length, total: rows.reduce((sum, item) => sum + Number(item.amount || 0), 0), savedAt: stored.savedAt || "" }; }
+function updateBatchProof(check, label) { const el = $("#batchProof"); if (!el) return; if (!check || !check.ok) { el.innerHTML = `版本 ${escapeHtml(APP_VERSION)} · 草稿只保存在当前浏览器 IndexedDB（仅同一浏览器可打开）。点击“复制本批次直达链接”前会先回读验证。`; return; } el.innerHTML = `版本 ${escapeHtml(APP_VERSION)} · ${escapeHtml(label || "已回读验证")}：<strong>${check.count} 条 / 合计 ${Number(check.total).toFixed(2)} 元</strong>${check.savedAt ? ` / 保存于 ${escapeHtml(formatDraftTime(check.savedAt))}` : ""}。草稿只保存在当前浏览器 IndexedDB（仅同一浏览器可打开）；直达链接仅含匿名批次号，不含任何票据信息，换浏览器/设备无法打开。`; }
+function renderBatchToolbar() { if (!$("#batchPanel")) return; const nameEl = $("#batchNameLabel"); if (nameEl) nameEl.textContent = batchReady ? (currentBatchId ? `${currentBatchLabel || "独立批次"}（批次号 ${currentBatchId}）` : "主草稿（旧版固定草稿）") : "未找到请求的批次"; const select = $("#batchSwitchSelect"); if (select) { const list = loadBatchRegistry(); const entries = [{ id: "main", label: "主草稿（兼容旧版）" }, ...list.filter((entry) => entry.id !== currentBatchId || true)]; if (currentBatchId && !entries.some((entry) => entry.id === currentBatchId)) entries.push({ id: currentBatchId, label: currentBatchLabel || "当前批次" }); select.innerHTML = entries.map((entry) => `<option value="${escapeHtml(entry.id)}">${escapeHtml(entry.label || "独立批次")}${entry.count !== undefined ? ` · ${entry.count}条` : ""}</option>`).join(""); select.value = currentBatchId || "main"; } const btn = $("#copyBatchLinkBtn"); if (btn) btn.disabled = !batchReady; updateBatchProof(batchVerifiedInfo, batchVerifiedInfo ? (batchLinkExplicit ? "已按批次定位并回读验证" : "已回读验证") : ""); document.body.dataset.batchState = batchReady ? "ready" : "missing"; document.body.dataset.batchId = currentBatchId || "main"; document.body.dataset.appVersion = APP_VERSION; }
+function showBatchMissing(reason) { batchReady = false; items.forEach(revokeInvoiceUrl); items = []; $("#projectInput").value = ""; $("#personInput").value = ""; document.body.classList.add("batch-blocked"); document.body.dataset.batchState = "missing"; renderAll(); renderBatchToolbar(); const modal = $("#batchMissingDialog"); if (modal) { const requested = batchLinkExplicit ? (new URLSearchParams(location.search).get("batch") || "(空)") : "(无)"; const msg = $("#batchMissingMessage"); if (msg) msg.textContent = `未找到该批次草稿（${reason || "记录不存在"}）。请求批次：${requested}。草稿只保存在当前浏览器 IndexedDB；换浏览器、换设备、隐私模式、清理浏览器数据或更换浏览器资料后无法打开。为避免显示空页或误开其他批次，已停止加载。`; modal.hidden = false; document.body.dataset.batchMissing = "1"; } setStatus(`未找到请求的批次草稿：${reason || "记录不存在"}。未加载其他批次，避免误开或覆盖。`); }
+async function initBatchStateAndRestore() {
+  document.body.dataset.appVersion = APP_VERSION;
+  const params = new URLSearchParams(location.search);
+  const rawParam = params.get("batch");
+  batchLinkExplicit = rawParam !== null;
+  if (batchLinkExplicit) {
+    const requested = String(rawParam || "").trim();
+    if (!requested) return showBatchMissing("批次号为空");
+    if (requested !== "main" && !/^[A-Za-z0-9_-]{6,64}$/.test(requested)) return showBatchMissing("批次号格式无效");
+    currentBatchId = requested === "main" ? "" : requested;
+    let draft = null;
+    try { draft = await getDraftFromKey(activeDraftKey(), requested === "main"); } catch (error) { console.error(error); }
+    if (!draft) return showBatchMissing(requested === "main" ? "当前浏览器没有主草稿记录" : "当前浏览器没有该批次记录");
+    if (currentBatchId && draft.batchId && draft.batchId !== currentBatchId) return showBatchMissing("记录批次号与请求不一致");
+    try { const rec = JSON.parse(localStorage.getItem(originTabStorageKey) || "null"); if (rec && rec.batch === requested && Date.now() - rec.ts < 10 * 60 * 1000 && rec.id) originTabId = rec.id; } catch {}
+    await applyDraftToPage(draft, false, true);
+    return;
+  }
+  let draft = null;
+  try { draft = await getDraftFromKey(legacyDraftKey, true); } catch (error) { console.error(error); }
+  if (draft) await applyDraftToPage(draft, false, false); else { renderAll(); renderBatchToolbar(); }
+}
+async function switchBatch(targetId) { try { if (batchReady) await saveDraft(false); } catch {} location.href = buildBatchUrl(targetId === "main" ? "main" : targetId); }
+async function createNewBatch() { if (batchReady) { try { await saveDraft(false); } catch {} } const newId = newBatchId(); const now = new Date(); const label = `批次 ${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`; items.forEach(revokeInvoiceUrl); items = []; $("#projectInput").value = ""; $("#personInput").value = ""; manualSortActive = false; detailSearchKeyword = ""; if (detailSearchInput) detailSearchInput.value = ""; dirty = false; currentBatchId = newId; currentBatchLabel = label; batchReady = true; batchLinkExplicit = false; batchVerifiedInfo = null; document.body.classList.remove("batch-blocked"); const modal = $("#batchMissingDialog"); if (modal) modal.hidden = true; history.replaceState(null, "", buildBatchUrl(newId)); renderAll(); renderBatchToolbar(); setStatus("已新建独立批次（尚未写入主草稿或其他批次的所有内容）。添加第一条明细后会自动保存在这个新批次。"); }
+async function copyBatchLink() { if (!batchReady) return setStatus("当前批次未成功定位，无法生成链接。"); syncTableControlsToItems(); if (!hasDraftableData()) return setStatus("当前批次没有明细，无法生成可定位的直达链接。请先添加或导入明细。"); const payload = draftPayload(); try { await saveDraftPayload(payload); } catch (error) { console.error(error); return setStatus("保存失败，无法生成直达链接：" + (error?.message || "IndexedDB 不可用")); } const check = await verifySavedPayload(payload, currentBatchId); if (!check.ok) return setStatus(`回读验证失败（${check.reason}），未生成直达链接。`); batchVerifiedInfo = check; const link = buildBatchUrl(currentBatchId || "main"); window.__reimbLastBatchLink = link; renderBatchToolbar(); const proof = $("#batchProof"); if (proof) { const line = document.createElement("div"); line.className = "batch-link-line"; line.innerHTML = `直达链接（仅同一浏览器有效）：<code id="batchLinkText">${escapeHtml(link)}</code>`; proof.appendChild(line); } try { await navigator.clipboard.writeText(link); setStatus(`已回读验证并复制本批次直达链接（仅同一浏览器可打开，链接内不含票据信息）：${link}`); } catch { setStatus(`已回读验证本批次（仅同一浏览器可打开）。请手动复制链接：${link}`); } }
+function focusOriginalTab() { let requested = false; if (originTabId && originTabId !== myTabId && tabChannel) { try { tabChannel.postMessage({ type: "focus-tab", target: originTabId, from: myTabId }); requested = true; } catch {} } if (window.opener && !window.opener.closed) { try { window.opener.focus(); requested = true; } catch {} } if (!requested) { try { window.focus(); } catch {} } return requested; }
+
+function openBatchImportDialog() { const dialog = $("#batchImportDialog"); if (!dialog) return; dialog.hidden = false; prepareBatchImportPreview(); }
+function closeBatchImportDialog() { const dialog = $("#batchImportDialog"); if (dialog) dialog.hidden = true; }
+function splitStructuredNames(value) { if (Array.isArray(value)) return value.map((v) => String(v || "").trim()).filter(Boolean); return String(value || "").split(/[、\n]/).map((v) => v.trim()).filter(Boolean); }
+function normalizeStructuredDate(value) { const text = String(value ?? "").trim(); let match = text.match(/^(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?$/); if (!match) match = text.match(/^(20\d{2})(\d{2})(\d{2})$/); if (!match) return ""; return normalizeDateParts(Number(match[1]), Number(match[2]), Number(match[3])); }
+function normalizeStructuredInvoices(row) {
+  let list = [];
+  if (Array.isArray(row.invoices)) list = row.invoices;
+  else if (typeof row.invoices === "string") list = splitStructuredNames(row.invoices).map((name) => ({ file: name }));
+  else if (row.invoices && typeof row.invoices === "object") list = [row.invoices];
+  if (!list.length) {
+    const names = splitStructuredNames(row.invoiceFileNames ?? row.invoiceFileName ?? "");
+    const amounts = splitStructuredNames(row.invoiceAmounts ?? row.invoiceAmount ?? "");
+    list = names.map((name, i) => ({ file: name, amount: amounts[i] || "" }));
+  }
+  return list.map((entry) => {
+    if (typeof entry === "string") return { fileName: entry.trim(), amount: "" };
+    const fileName = String(entry.file || entry.name || entry.filename || entry.invoiceFile || "").trim();
+    const rawAmount = entry.amount ?? entry.invoiceAmount ?? "";
+    const amount = rawAmount === "" || rawAmount === null || rawAmount === undefined ? "" : Number(rawAmount);
+    return { fileName, amount: Number.isFinite(amount) ? amount.toFixed(2) : String(rawAmount || "") };
+  }).filter((entry) => entry.fileName);
+}
+async function prepareBatchImportPreview() {
+  const previewEl = $("#batchImportPreview"); const commitBtn = $("#batchImportCommitBtn"); if (!previewEl) return;
+  const run = ++batchPreviewRun; pendingBatchImport = null; if (commitBtn) commitBtn.disabled = true;
+  const jsonFile = batchJsonInputEl?.files?.[0]; const originalFiles = Array.from(batchOriginalsInputEl?.files || []);
+  if (!jsonFile) { previewEl.innerHTML = "尚未选择结构化结果 JSON。"; return; }
+  previewEl.textContent = "正在读取并校验结构化结果与原件映射…";
+  const errors = []; const warnings = [];
+  let data;
+  try { data = JSON.parse(await jsonFile.text()); } catch (error) { previewEl.innerHTML = `<div class="batch-import-errors"><strong>JSON 解析失败：</strong>${escapeHtml(error?.message || "格式错误")}</div>`; return; }
+  if (run !== batchPreviewRun) return;
+  if (Array.isArray(data)) data = { items: data };
+  if (!data || typeof data !== "object") { previewEl.innerHTML = `<div class="batch-import-errors"><strong>结构化结果格式不正确：</strong>需要 JSON 对象或数组。</div>`; return; }
+  if (data.format && data.format !== "reimbursement-structured-v1") errors.push(`不支持的 format：${data.format}（应为 reimbursement-structured-v1）`);
+  const rawRows = data.items || data.rows || data.details;
+  if (!Array.isArray(rawRows) || !rawRows.length) { previewEl.innerHTML = `<div class="batch-import-errors"><strong>没有可导入的明细：</strong>JSON 中缺少非空 items 数组。</div>`; return; }
+  const originals = new Map(); const originalLower = new Map(); const duplicateNames = new Set();
+  for (const file of originalFiles) { if (originals.has(file.name)) duplicateNames.add(file.name); originals.set(file.name, file); originalLower.set(file.name.toLowerCase(), file); }
+  if (duplicateNames.size) errors.push(`所选原件中存在重名文件：${[...duplicateNames].join("、")}。请只保留一份。`);
+  const findOriginal = (name) => originals.get(name) || originalLower.get(String(name).toLowerCase()) || null;
+  const isImageFile = (file) => /^image\//i.test(file.type) || /\.(png|jpe?g|webp|bmp|gif)$/i.test(file.name || "");
+  const isPdfFile = (file) => /\.pdf$/i.test(file.name || "") || file.type === "application/pdf";
+  const referencedInvoices = new Map();
+  const normalizedRows = [];
+  let total = 0;
+  rawRows.forEach((row, index) => {
+    const n = index + 1; const rowLabel = `第 ${n} 行`;
+    if (!row || typeof row !== "object") { errors.push(`${rowLabel} 不是对象`); return; }
+    const date = normalizeStructuredDate(row.date);
+    if (!date) errors.push(`${rowLabel} 日期无效：${row.date ?? "(空)"}（需要 YYYY-MM-DD）`);
+    const hasPaid = row.paidAmount !== undefined && row.paidAmount !== null && row.paidAmount !== "";
+    const hasRefund = row.refundAmount !== undefined && row.refundAmount !== null && row.refundAmount !== "";
+    let paidAmount = ""; let refundAmount = ""; let net = null;
+    if (hasPaid) {
+      const paid = Number(String(row.paidAmount).replace(/,/g, "")); const refund = hasRefund ? Number(String(row.refundAmount).replace(/,/g, "")) : 0;
+      if (!Number.isFinite(paid) || paid <= 0) errors.push(`${rowLabel} paidAmount 无效：${row.paidAmount}`);
+      if (!Number.isFinite(refund) || refund < 0) errors.push(`${rowLabel} refundAmount 无效：${row.refundAmount}`);
+      const computed = Math.round((Number(paid || 0) - Number(refund || 0)) * 100) / 100;
+      const explicit = row.amount ?? row.netAmount ?? row.net;
+      if (explicit !== undefined && explicit !== null && explicit !== "" && Math.abs(Number(explicit) - computed) > 0.005) errors.push(`${rowLabel} 净额不一致：amount=${explicit}，但 ${paid} - ${refund || 0} = ${computed.toFixed(2)}`);
+      if (computed <= 0) errors.push(`${rowLabel} 主支付减退款后的净额必须大于 0（计算值 ${computed.toFixed(2)}）`);
+      net = computed; paidAmount = Number(paid || 0).toFixed(2); refundAmount = Number(refund || 0).toFixed(2);
+    } else {
+      if (hasRefund && Number(row.refundAmount) > 0) errors.push(`${rowLabel} 有 refundAmount 但缺少 paidAmount，无法核对净额`);
+      const explicit = row.amount ?? row.netAmount ?? row.net;
+      net = Number(String(explicit ?? "").replace(/,/g, ""));
+      if (!Number.isFinite(net) || net <= 0) errors.push(`${rowLabel} 金额无效：${explicit ?? "(空)"}`);
+    }
+    const amountNumber = Number(net);
+    if (Number.isFinite(amountNumber)) total += amountNumber;
+    let description = String(row.description ?? row.memo ?? "").trim() || "结构化导入明细";
+    let category = categories.includes(row.category) ? row.category : guessCategory(normalizeText(description)).category;
+    let type = String(row.type ?? "").trim();
+    if (!type) { const guessed = guessCategory(normalizeText(description)); type = guessed.category === category && guessed.type ? guessed.type : category; }
+    const screenshotName = String(row.screenshot ?? row.screenshotFile ?? row.screenshotFileName ?? row.image ?? "").trim().split(/[\\/]/).pop();
+    let screenshotFile = null; if (screenshotName) { const found = findOriginal(screenshotName); if (!found) warnings.push(`${rowLabel} 缺少付款截图原件：${screenshotName}`); else if (!isImageFile(found)) warnings.push(`${rowLabel} 的 screenshot 映射不是图片：${found.name}`); else screenshotFile = found; }
+    const invoiceItems = normalizeStructuredInvoices(row).map((inv) => {
+      const found = findOriginal(inv.fileName);
+      if (!found) warnings.push(`${rowLabel} 缺少发票原件：${inv.fileName}`);
+      else if (!isPdfFile(found)) warnings.push(`${rowLabel} 的发票映射不是 PDF：${found.name}`);
+      const file = found && isPdfFile(found) ? found : null;
+      if (file) { const key = file.name.toLowerCase(); if (!referencedInvoices.has(key)) referencedInvoices.set(key, []); referencedInvoices.get(key).push(n); }
+      if (inv.amount !== "" && (!Number.isFinite(Number(inv.amount)) || Number(inv.amount) < 0)) errors.push(`${rowLabel} 发票金额无效：${inv.amount}`);
+      return { fileName: inv.fileName, amount: inv.amount === "" ? "" : Number(inv.amount).toFixed(2), file };
+    });
+    const invoiceNames = invoiceItems.map((entry) => entry.file ? entry.file.name : entry.fileName); const invoiceAmounts = invoiceItems.map((entry) => entry.amount).filter(Boolean);
+    normalizedRows.push({ date, description, category, type, amount: Number.isFinite(amountNumber) ? amountNumber.toFixed(2) : "", paidAmount, refundAmount, screenshotName, screenshotFile, invoiceItems, invoiceNames, invoiceAmounts });
+  });
+  referencedInvoices.forEach((rows, name) => { if (rows.length > 1) warnings.push(`发票原件 ${name} 被多行引用（第 ${rows.join("、")} 行），请核对是否重复。`); });
+  const referencedScreenshotNames = new Set(normalizedRows.map((r) => r.screenshotFile?.name).filter(Boolean)); const referencedInvoiceNames = new Set([...referencedInvoices.keys()]);
+  const referencedOriginalNames = new Set([...referencedScreenshotNames, ...originalFiles.filter((f) => { const n = f.name.toLowerCase(); return referencedInvoiceNames.has(n); }).map((f) => f.name)]);
+  const unreferencedCount = originalFiles.filter((f) => !referencedOriginalNames.has(f.name)).length;
+  if (unreferencedCount) warnings.push(`有 ${unreferencedCount} 份所选原件未被 JSON 引用，将忽略。`);
+  const screenshotRows = normalizedRows.filter((r) => r.screenshotName);
+  const invoiceRefs = normalizedRows.reduce((sum, r) => sum + r.invoiceItems.length, 0);
+  const matchedInvoiceRefs = normalizedRows.reduce((sum, r) => sum + r.invoiceItems.filter((inv) => inv.file).length, 0);
+  const stats = { rowCount: normalizedRows.length, total, dateMin: normalizedRows.map((r) => r.date).filter(Boolean).sort()[0] || "", dateMax: normalizedRows.map((r) => r.date).filter(Boolean).sort().slice(-1)[0] || "", screenshotRows: screenshotRows.length, screenshotMatched: screenshotRows.filter((r) => r.screenshotFile).length, invoiceRefs, invoiceMatched: matchedInvoiceRefs };
+  const meta = { batchLabel: String(data.batchLabel || data.name || "").trim().slice(0, 60), project: String(data.project || "").trim(), person: String(data.person || "").trim() };
+  const prepared = { errors, warnings, rows: normalizedRows, meta, stats, originalsByName: originals };
+  pendingBatchImport = prepared;
+  const errorHtml = errors.length ? `<div class="batch-import-errors"><strong>校验未通过（${errors.length} 项）：</strong><ul>${errors.slice(0, 30).map((e) => `<li>${escapeHtml(e)}</li>`).join("")}</ul>${errors.length > 30 ? `<div>…另有 ${errors.length - 30} 项</div>` : ""}</div>` : "";
+  const warnHtml = warnings.length ? `<div class="batch-import-warnings"><strong>提示（${warnings.length} 项）：</strong><ul>${warnings.slice(0, 30).map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul>${warnings.length > 30 ? `<div>…另有 ${warnings.length - 30} 项</div>` : ""}</div>` : "";
+  const rowsHtml = normalizedRows.map((r, i) => `<tr><td>${i + 1}</td><td>${escapeHtml(r.date)}</td><td>${escapeHtml(r.amount)}${Number(r.refundAmount || 0) > 0 ? `<br><small>主付 ${escapeHtml(r.paidAmount)} - 退 ${escapeHtml(r.refundAmount)}</small>` : ""}</td><td>${escapeHtml(r.category)}/${escapeHtml(r.type)}</td><td>${escapeHtml(r.description)}</td><td>${r.screenshotFile ? "✓ " + escapeHtml(r.screenshotFile.name) : (r.screenshotName ? "缺 " + escapeHtml(r.screenshotName) : "—")}</td><td>${r.invoiceItems.length ? r.invoiceItems.map((inv) => (inv.file ? "✓ " : "缺 ") + escapeHtml(inv.file ? inv.file.name : inv.fileName) + (inv.amount ? `（${escapeHtml(inv.amount)}）` : "")).join("<br>") : "—"}</td></tr>`).join("");
+  previewEl.innerHTML = `<div class="batch-import-summary"><strong>${stats.rowCount} 条 / 合计 ${stats.total.toFixed(2)} 元</strong>${stats.dateMin ? ` · 日期 ${escapeHtml(stats.dateMin)} ~ ${escapeHtml(stats.dateMax)}` : ""} · 付款截图匹配 ${stats.screenshotMatched}/${stats.screenshotRows} · 发票原件匹配 ${stats.invoiceMatched}/${stats.invoiceRefs}。导入后将创建独立新批次，不覆盖主草稿或其他批次，也不会自动导出或提交审批。</div>${errorHtml}${warnHtml}<div class="batch-preview-table-wrap"><table class="batch-preview-table"><thead><tr><th>#</th><th>日期</th><th>金额(净额)</th><th>类别/类型</th><th>说明</th><th>付款截图</th><th>发票 PDF</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+  if (commitBtn) commitBtn.disabled = errors.length > 0 || !normalizedRows.length;
+}
+async function commitBatchImport() {
+  const btn = $("#batchImportCommitBtn"); const prepared = pendingBatchImport;
+  if (!prepared || prepared.errors.length) return setStatus("请先修正校验错误再导入。");
+  if (btn) { btn.disabled = true; btn.textContent = "正在导入并回读验证…"; }
+  try {
+    const newId = newBatchId(); const newLabel = prepared.meta.batchLabel || `结构化批次 ${new Date().toLocaleString("zh-CN", { hour12: false })}`;
+    const built = [];
+    for (let i = 0; i < prepared.rows.length; i += 1) {
+      const row = prepared.rows[i];
+      setStatus(`正在准备结构化批次 ${i + 1}/${prepared.rows.length}：${row.description}`);
+      let imageUrl = ""; if (row.screenshotFile) imageUrl = await imageFileToDraftDataUrl(row.screenshotFile);
+      const entries = row.invoiceItems.map((inv) => inv.file ? { file: inv.file, name: inv.file.name, url: URL.createObjectURL(inv.file), amount: inv.amount || "" } : { file: null, name: inv.fileName, url: "", amount: inv.amount || "" });
+      const rawParts = ["结构化批量导入（reimbursement-structured-v1）", `第 ${i + 1} 行`]; if (row.screenshotName) rawParts.push(`截图映射：${row.screenshotFile ? row.screenshotFile.name : "缺少 " + row.screenshotName}`); if (row.invoiceNames.length) rawParts.push(`发票映射：${row.invoiceNames.join("、")}`); if (Number(row.refundAmount || 0) > 0) rawParts.push(`净额口径：主支付 ${row.paidAmount} - 退款 ${row.refundAmount} = ${row.amount}`);
+      built.push({ id: crypto.randomUUID(), sortOrder: i + 1, fileName: row.screenshotFile ? row.screenshotFile.name : (row.screenshotName || ""), imageUrl, screenshotPreviewUrl: imageUrl, rawText: rawParts.join("\n"), date: row.date, category: row.category, type: row.type, amount: row.amount, screenshotAmount: row.amount, description: row.description, invoiceFile: null, invoiceFiles: entries, invoiceFileName: row.invoiceNames.join("、"), invoiceFileUrl: entries.find((entry) => entry.url)?.url || "", invoiceLink: "", invoiceAmount: row.invoiceAmounts.join("、"), invoice: entries.length ? "有票" : "待补", source: "结构化批量导入", paidAmount: row.paidAmount, refundAmount: row.refundAmount });
+    }
+    const payload = { version: 2, savedAt: new Date().toISOString(), batchId: newId, batchLabel: newLabel, project: prepared.meta.project || "", person: prepared.meta.person || "", source: "结构化批量导入 v1", manualSortActive: false, items: built.map(serializeItemForDraft) };
+    await putDraftToKey(batchDraftPrefix + newId, payload);
+    const check = await verifySavedPayload(payload, newId);
+    if (!check.ok) throw new Error("回读校验失败：" + check.reason);
+    if (currentBatchId && currentBatchId !== newId) { try { if (hasDraftableData()) await saveDraftPayload(draftPayload()); } catch {} }
+    items.forEach(revokeInvoiceUrl);
+    currentBatchId = newId; currentBatchLabel = newLabel; batchReady = true; batchLinkExplicit = true; batchVerifiedInfo = check; manualSortActive = false; detailSearchKeyword = ""; if (detailSearchInput) detailSearchInput.value = "";
+    items = built; $("#projectInput").value = payload.project; $("#personInput").value = payload.person; dirty = false;
+    history.replaceState(null, "", buildBatchUrl(newId));
+    document.body.classList.remove("batch-blocked"); const missingModal = $("#batchMissingDialog"); if (missingModal) missingModal.hidden = true;
+    saveBatchRegistry([{ id: newId, label: newLabel, count: built.length, total: Number(check.total.toFixed(2)), savedAt: payload.savedAt, updatedAt: Date.now() }, ...loadBatchRegistry().filter((entry) => entry.id !== newId)]);
+    renderAll(); renderBatchToolbar(); updateBatchProof(check, "结构化导入已回读验证");
+    const focusedOrigin = focusOriginalTab();
+    window.__reimbLastImport = { ok: true, batchId: newId, count: built.length, total: Number(check.total.toFixed(2)), verified: true, focusedOrigin, finishedAt: Date.now() };
+    setStatus(`已导入 ${built.length} 条到独立新批次（已回读验证，合计 ${check.total.toFixed(2)} 元）。原主草稿未改动；当前仍为“待确认明细”，未导出任何文件，请核对修改后再由本人确认导出或提交。`);
+    if (pendingBatchImport === prepared) pendingBatchImport = null;
+    closeBatchImportDialog(); const previewEl = $("#batchImportPreview"); if (previewEl) previewEl.textContent = "尚未选择文件。"; if (batchJsonInputEl) batchJsonInputEl.value = ""; if (batchOriginalsInputEl) batchOriginalsInputEl.value = "";
+  } catch (error) { console.error(error); window.__reimbLastImport = { ok: false, error: error?.message || String(error) }; setStatus("批量导入失败：" + (error?.message || "未知错误") + "。未改动主草稿或其他批次。"); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = "确认导入到新批次"; } }
+}
+window.__reimbGetState = () => ({ appVersion: APP_VERSION, batchId: currentBatchId || "main", batchLabel: currentBatchLabel, batchReady, link: buildBatchUrl(currentBatchId || "main"), count: items.length, total: Number(sumAmount(items).toFixed(2)), verified: !!batchVerifiedInfo?.ok, items: items.map((item) => ({ id: item.id, date: item.date, amount: item.amount, description: item.description, fileName: item.fileName, invoiceNames: invoiceEntries(item).map((e) => e.name), invoiceUrls: invoiceEntries(item).map((e) => !!e.url), screenshot: !!item.imageUrl })) });
 function renderTable() { tableBody.innerHTML = ""; if (!items.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">还没有明细。上传付款截图后会自动生成待确认行。</td></tr>`; return; } refreshWechatLongshotPreviews(); const ordered = filteredDetailItems(); if (!ordered.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">没有找到匹配“${escapeHtml(detailSearchKeyword)}”的明细。清空搜索框可恢复全部。</td></tr>`; return; } for (const item of ordered) { const row = document.createElement("tr"); row.dataset.rowId = item.id; const invoiceStatus = hasInvoice(item); row.innerHTML = `<td><input type="date" value="${escapeHtml(item.date)}" data-id="${item.id}" data-field="date"></td><td>${categorySelect(item)}</td><td><input value="${escapeHtml(item.type)}" data-id="${item.id}" data-field="type"></td><td><input class="${item.amount ? "" : "needs-check"}" type="number" step="0.01" value="${escapeHtml(item.amount)}" placeholder="待填写" data-id="${item.id}" data-field="amount"></td><td><textarea data-id="${item.id}" data-field="description">${escapeHtml(item.description)}</textarea></td><td class="${invoiceStatus === "有票" ? "invoice-yes" : "invoice-no"}">${invoiceStatus}</td><td>${invoiceCell(item)}</td><td>${screenshotCell(item)}</td><td><div class="row-actions"><button class="delete" data-delete="${item.id}">删除本条</button><button class="drag-handle" type="button" data-drag-handle="${item.id}" aria-label="拖动调整顺序">拖动</button></div></td>`; tableBody.appendChild(row); } bindTableEvents(); }
 function filterDetailRows() { syncTableControlsToItems(); detailSearchKeyword = normalizeText(detailSearchInput?.value || "").trim().toLowerCase(); renderTable(); if (detailSearchKeyword) setStatus(`已筛选出 ${filteredDetailItems().length} 条匹配明细。清空搜索框可恢复全部。`); }
 function filteredDetailItems() { const ordered = sortedItems(); return detailSearchKeyword ? ordered.filter((entry) => detailSearchText(entry, detailSearchKeyword).includes(detailSearchKeyword)) : ordered; }

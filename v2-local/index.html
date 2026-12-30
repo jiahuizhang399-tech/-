@@ -46,7 +46,33 @@
   <script defer src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <style>.invoice-files{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;max-width:100%}.invoice-files .invoice-file{display:block;width:100%;max-width:100%;height:auto!important;min-height:18px!important;max-height:none!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}</style>
-  <script defer src="app.js?v=local-v2-rapidocr-55"></script>
+  <style>
+    .batch-panel{margin:14px 0 0;padding:14px 18px;border:1px solid rgba(15,91,99,.18);border-radius:18px;background:#fffdf7}
+    .batch-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+    .batch-info{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:260px;flex:1 1 420px;color:#17383d}
+    .batch-scope-note{font-size:12px;color:#6b777a}
+    .batch-row .actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+    .batch-row select{height:36px;border:1px solid rgba(15,91,99,.25);border-radius:10px;background:#fff;padding:0 8px;max-width:230px}
+    .batch-proof{margin-top:8px;font-size:12px;line-height:1.55;color:#516166;overflow-wrap:anywhere}
+    .batch-link-line{margin-top:4px}.batch-link-line code{user-select:all;background:#eef5f2;padding:2px 6px;border-radius:6px;font-size:11px}
+    .batch-import-card{width:min(980px,100%)}
+    .batch-import-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin:10px 0}
+    .batch-import-grid label{display:flex;flex-direction:column;gap:6px;font-weight:700;color:#294e50}
+    .batch-import-grid input{padding:8px;border:1px solid #cfc8b8;border-radius:10px;background:#fff}
+    #batchImportPreview{max-height:46vh;overflow:auto;border:1px solid #e3dccb;border-radius:12px;padding:12px;background:#fff;font-size:13px;line-height:1.5}
+    .batch-import-summary{margin-bottom:8px}.batch-import-errors{background:#fff0ef;border:1px solid #e2a09a;color:#8b1e14;border-radius:10px;padding:8px 10px;margin:8px 0}.batch-import-warnings{background:#fff8e8;border:1px solid #e7c989;color:#6b4a08;border-radius:10px;padding:8px 10px;margin:8px 0}
+    .batch-import-errors ul,.batch-import-warnings ul{margin:4px 0 0;padding-left:20px}
+    .batch-preview-table{width:100%;border-collapse:collapse;font-size:12px}.batch-preview-table th,.batch-preview-table td{border-bottom:1px solid #eee7d8;padding:5px 6px;text-align:left;vertical-align:top;word-break:break-word}
+    .batch-missing-dialog{position:fixed;inset:0;z-index:2147483646;display:grid;place-items:center;padding:18px;background:rgba(24,31,31,.62)}
+    .batch-missing-dialog[hidden]{display:none}
+    .batch-missing-card{width:min(600px,100%);padding:22px;border-radius:20px;background:#fffaf1;box-shadow:0 20px 70px rgba(0,0,0,.35)}
+    .batch-missing-card h2{margin:0 0 10px;color:#8b1e14}.batch-missing-card p{color:#3f4f52;line-height:1.65}
+    .batch-missing-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:10px;margin-top:16px}.batch-missing-actions button{padding:9px 14px;border:0;border-radius:10px;cursor:pointer;font-weight:700;background:#e8e3d5;color:#17383d}.batch-missing-actions .primary{background:#176b4a;color:#fff}
+    body.batch-blocked .app-layout{filter:blur(2px);pointer-events:none;user-select:none}
+    body.tab-focused-flash .hero{outline:4px solid #e08d12;outline-offset:6px;border-radius:14px}
+    @media(max-width:760px){.batch-row{align-items:stretch}.batch-row .actions{width:100%}.batch-row .actions button{flex:1 1 auto}}
+  </style>
+  <script defer src="app.js?v=local-v2-rapidocr-56"></script>
 </head>
 <body>
   <main class="shell">
@@ -87,6 +113,20 @@
         </section>
     </section>
 
+    <section class="panel batch-panel" id="batchPanel">
+      <div class="batch-row">
+        <div class="batch-info"><strong>当前批次：</strong><span id="batchNameLabel">主草稿（旧版固定草稿）</span><span class="batch-scope-note">草稿只保存在当前浏览器 IndexedDB；直达链接只含匿名批次号，不含票据信息，仅同一浏览器可打开。</span></div>
+        <div class="actions">
+          <select id="batchSwitchSelect" aria-label="切换本机批次"></select>
+          <button class="ghost" id="copyBatchLinkBtn" type="button">复制本批次直达链接</button>
+          <button class="ghost" id="newBatchBtn" type="button">新建独立批次</button>
+          <button class="ghost" id="focusOriginBtn" type="button">聚焦原标签页</button>
+          <button id="batchImportBtn" type="button">批量导入识别结果</button>
+        </div>
+      </div>
+      <div class="batch-proof" id="batchProof"></div>
+    </section>
+
     <section class="grid two">
       <section class="panel">
         <div class="section-head"><h2>待确认明细</h2><div class="detail-search"><input id="detailSearchInput" type="search" placeholder="搜索明细文字/金额/日期"><button class="ghost" id="detailSearchBtn" type="button">搜索</button></div><div class="actions"><button class="ghost" id="linkInvoiceFolderBtn" type="button">重连发票文件夹</button><button class="ghost" id="saveDraftBtn">保存状态</button><button class="ghost" id="restoreDraftBtn">恢复状态</button><button class="ghost" id="clearDraftBtn">清空草稿</button><button class="ghost" id="addItemBtn">新增明细</button><button class="ghost" id="clearBtn">清空明细</button></div></div>
@@ -96,6 +136,26 @@
 
     <section class="panel" id="reportPreviewPanel"><div class="section-head"><h2>报销单预览</h2><div class="actions"><button class="ghost" id="exportReportPreviewBtn">导出预览图</button></div></div><div id="reportPreview" class="report-preview"></div></section>
     </section>
+  <div class="batch-missing-dialog" id="batchMissingDialog" hidden>
+    <section class="batch-missing-card" role="alertdialog" aria-modal="true" aria-labelledby="batchMissingTitle">
+      <h2 id="batchMissingTitle">找不到这个批次的草稿</h2>
+      <p id="batchMissingMessage"></p>
+      <p>说明：直达链接用匿名批次号定位草稿；草稿数据只存在本机当前浏览器的 IndexedDB，不会放到网址、代码仓库或公共网络存储。换浏览器或换设备后链接打不开是预期现象。</p>
+      <div class="batch-missing-actions"><button type="button" id="batchMissingNewBtn">在当前浏览器新建空白批次</button><button type="button" class="primary" id="batchMissingMainBtn">打开主草稿</button></div>
+    </section>
+  </div>
+  <div class="memo-import-dialog" id="batchImportDialog" hidden>
+    <section class="memo-import-card batch-import-card" role="dialog" aria-modal="true" aria-labelledby="batchImportTitle">
+      <h2 id="batchImportTitle">批量导入结构化识别结果</h2>
+      <p>选择结构化 JSON 与对应原件（付款截图、发票 PDF），先校验预览；点“确认导入到新批次”后才会写入独立的新批次。不会覆盖主草稿或其他批次，不会自动导出，也不会提交审批。导入后仍需逐项核对修改，并由本人明确确认后才导出。</p>
+      <div class="batch-import-grid">
+        <label>1. 结构化结果 JSON（reimbursement-structured-v1）<input type="file" id="batchJsonInput" accept=".json,application/json"></label>
+        <label>2. 对应原件（可多选图片/PDF，文件名需与 JSON 映射一致）<input type="file" id="batchOriginalsInput" accept="image/*,application/pdf,.pdf" multiple></label>
+      </div>
+      <div id="batchImportPreview">尚未选择文件。</div>
+      <div class="memo-import-actions"><button type="button" id="batchImportCancelBtn">取消</button><button type="button" class="primary" id="batchImportCommitBtn" disabled>确认导入到新批次</button></div>
+    </section>
+  </div>
   </main>
 
   <div class="image-viewer" id="imageViewer" aria-hidden="true"><button class="viewer-close" id="viewerClose" type="button">关闭</button><img id="viewerImage" alt="截图大图预览"><div class="viewer-caption" id="viewerCaption"></div></div>
