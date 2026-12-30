@@ -25,7 +25,7 @@ let manualSortActive = false;
 let detailSearchKeyword = "";
 let refreshingWechatPreview = false;
 let wechatLongOcrRunning = false;
-const APP_VERSION = "local-v2-rapidocr-56";
+const APP_VERSION = "local-v2-rapidocr-57";
 const legacyDraftKey = draftKey;
 const batchDraftPrefix = "reimbursement-draft-v2:batch:";
 const batchRegistryKey = "reimbursement-batch-registry-v1";
@@ -136,6 +136,7 @@ const batchOriginalsInputEl = $("#batchOriginalsInput");
 if (batchJsonInputEl) batchJsonInputEl.addEventListener("change", () => prepareBatchImportPreview());
 if (batchOriginalsInputEl) batchOriginalsInputEl.addEventListener("change", () => prepareBatchImportPreview());
 $("#batchImportBtn")?.addEventListener("click", openBatchImportDialog);
+$("#genericDirectInput")?.addEventListener("change", (event) => { const files = Array.from(event.target.files || []); event.target.value = ""; if (files.length) runGenericDirectImport(files); });
 $("#batchImportCancelBtn")?.addEventListener("click", closeBatchImportDialog);
 $("#batchImportCommitBtn")?.addEventListener("click", commitBatchImport);
 $("#batchSwitchSelect")?.addEventListener("change", (event) => switchBatch(event.target.value));
@@ -2563,6 +2564,65 @@ async function commitBatchImport() {
   } catch (error) { console.error(error); window.__reimbLastImport = { ok: false, error: error?.message || String(error) }; setStatus("批量导入失败：" + (error?.message || "未知错误") + "。未改动主草稿或其他批次。"); }
   finally { if (btn) { btn.disabled = false; btn.textContent = "确认导入到新批次"; } }
 }
+
+async function runGenericDirectImport(fileList) {
+  const files = Array.from(fileList || []);
+  const images = files.filter((file) => file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name));
+  const pdfs = files.filter((file) => file.type === "application/pdf" || /\.pdf$/i.test(file.name));
+  if (!images.length && !pdfs.length) { window.__reimbLastGeneric = { ok: false, error: "no-files" }; return setStatus("本机直接识别失败：没有可用的截图或 PDF。请直接选择图片和电子发票，不需要安装本机程序。主草稿未改动。"); }
+  if (pdfs.length && !window.pdfjsLib) { window.__reimbLastGeneric = { ok: false, error: "pdfjs-missing" }; return setStatus("本机直接识别失败：浏览器里的 PDF 组件还没加载好。请刷新本页后重试，不需要安装本机服务。主草稿未改动。"); }
+  const startedAt = Date.now();
+  try {
+    await createNewBatch();
+    const failures = [];
+    for (let index = 0; index < images.length; index += 1) {
+      const file = images[index];
+      setStatus(`本机直接识别 ${index + 1}/${images.length}：${file.name}`);
+      const imageUrl = await imageFileToDraftDataUrl(file);
+      let screenshotPreviewUrl = imageUrl; let text = "";
+      try {
+        const prepared = await prepareImageForOcr(file);
+        const recognized = await recognizePaymentImage(prepared, file.name);
+        text = recognized.text;
+        const parsedPreview = parsePaymentText(text, file.name);
+        screenshotPreviewUrl = await imageFileToAmountPreviewDataUrl(file, selectBestAmountPreviewBox(recognized.amountPreviewCandidates, parsedPreview.amount, prepared.fullWidth, prepared.fullHeight), prepared.fullWidth, prepared.fullHeight) || imageUrl;
+      } catch (error) { console.error(error); failures.push(`${file.name}：截图识别失败，已保留原件预览，可手动改金额`); }
+      const parsed = parsePaymentText(text, file.name);
+      items.push({ id: crypto.randomUUID(), sortOrder: nextSortOrder(), fileName: file.name, imageUrl, screenshotPreviewUrl, rawText: `${text}\n__AMOUNT_EXPLAIN__ ${explainPaymentAmount(text)}`, screenshotAmount: parsed.amount, invoiceFile: null, invoiceFileName: "", invoiceFileUrl: "", invoiceLink: "", invoiceAmount: "", ...parsed });
+      renderAll();
+    }
+    let matched = 0, unmatched = 0;
+    if (pdfs.length) window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
+    for (let index = 0; index < pdfs.length; index += 1) {
+      const file = pdfs[index];
+      setStatus(`正在读取电子发票 ${index + 1}/${pdfs.length}：${file.name}`);
+      try {
+        const amounts = await getInvoiceAmounts(file);
+        const result = matchInvoiceToItem(file, amounts);
+        if (result === "matched" || result === "reupload") matched += 1;
+        else {
+          unmatched += 1;
+          const amount = amounts[0] || "";
+          const cat = guessCategory(normalizeText(file.name));
+          items.push({ id: crypto.randomUUID(), sortOrder: nextSortOrder(), fileName: "", imageUrl: "", screenshotPreviewUrl: "", rawText: `电子发票未匹配到付款截图：${file.name}`, date: "", category: cat.category, type: cat.type, amount: amount ? Number(amount).toFixed(2) : "", screenshotAmount: "", description: `未匹配发票 ${file.name}`, invoiceFile: null, invoiceFileName: "", invoiceFileUrl: "", invoiceLink: "", invoiceAmount: "", invoice: "待补" });
+          addInvoiceToItem(items[items.length - 1], file, amount);
+          failures.push(`${file.name}：没有同金额付款截图，已单独挂上发票预览`);
+        }
+      } catch (error) { console.error(error); unmatched += 1; failures.push(`${file.name}：电子发票读取失败`); }
+    }
+    markDirtyAndSave(); renderAll();
+    const shotOk = images.filter((file) => items.some((item) => item.fileName === file.name && item.imageUrl)).length;
+    const pdfOk = pdfs.filter((file) => items.some((item) => invoiceEntries(item).some((entry) => entry.name === file.name && entry.url))).length;
+    window.__reimbLastGeneric = { ok: shotOk === images.length && pdfOk === pdfs.length, startedAt, finishedAt: Date.now(), images: images.length, pdfs: pdfs.length, shotPreview: shotOk, pdfPreview: pdfOk, matched, unmatched, failures: failures.slice(0, 30), batchId: currentBatchId, count: items.length, total: Number(sumAmount(items).toFixed(2)) };
+    const failText = failures.length ? ` 需要核对：${failures.slice(0, 6).join("；")}` : "";
+    setStatus(`本机直接识别完成：截图 ${images.length} 张（可预览 ${shotOk}），发票 ${pdfs.length} 份（可预览 ${pdfOk}，挂到同金额 ${matched}，未匹配 ${unmatched}）。已写入独立批次，主草稿未改动。${failText}`);
+  } catch (error) {
+    console.error(error);
+    window.__reimbLastGeneric = { ok: false, error: error?.message || String(error), startedAt, finishedAt: Date.now() };
+    setStatus("本机直接识别失败：" + (error?.message || "未知错误") + "。不需要安装本机服务；请刷新页面后重选文件。主草稿未改动。");
+  }
+}
+
 window.__reimbGetState = () => ({ appVersion: APP_VERSION, batchId: currentBatchId || "main", batchLabel: currentBatchLabel, batchReady, link: buildBatchUrl(currentBatchId || "main"), count: items.length, total: Number(sumAmount(items).toFixed(2)), verified: !!batchVerifiedInfo?.ok, items: items.map((item) => ({ id: item.id, date: item.date, amount: item.amount, description: item.description, fileName: item.fileName, invoiceNames: invoiceEntries(item).map((e) => e.name), invoiceUrls: invoiceEntries(item).map((e) => !!e.url), screenshot: !!item.imageUrl })) });
 function renderTable() { tableBody.innerHTML = ""; if (!items.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">还没有明细。上传付款截图后会自动生成待确认行。</td></tr>`; return; } refreshWechatLongshotPreviews(); const ordered = filteredDetailItems(); if (!ordered.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">没有找到匹配“${escapeHtml(detailSearchKeyword)}”的明细。清空搜索框可恢复全部。</td></tr>`; return; } for (const item of ordered) { const row = document.createElement("tr"); row.dataset.rowId = item.id; const invoiceStatus = hasInvoice(item); row.innerHTML = `<td><input type="date" value="${escapeHtml(item.date)}" data-id="${item.id}" data-field="date"></td><td>${categorySelect(item)}</td><td><input value="${escapeHtml(item.type)}" data-id="${item.id}" data-field="type"></td><td><input class="${item.amount ? "" : "needs-check"}" type="number" step="0.01" value="${escapeHtml(item.amount)}" placeholder="待填写" data-id="${item.id}" data-field="amount"></td><td><textarea data-id="${item.id}" data-field="description">${escapeHtml(item.description)}</textarea></td><td class="${invoiceStatus === "有票" ? "invoice-yes" : "invoice-no"}">${invoiceStatus}</td><td>${invoiceCell(item)}</td><td>${screenshotCell(item)}</td><td><div class="row-actions"><button class="delete" data-delete="${item.id}">删除本条</button><button class="drag-handle" type="button" data-drag-handle="${item.id}" aria-label="拖动调整顺序">拖动</button></div></td>`; tableBody.appendChild(row); } bindTableEvents(); }
 function filterDetailRows() { syncTableControlsToItems(); detailSearchKeyword = normalizeText(detailSearchInput?.value || "").trim().toLowerCase(); renderTable(); if (detailSearchKeyword) setStatus(`已筛选出 ${filteredDetailItems().length} 条匹配明细。清空搜索框可恢复全部。`); }

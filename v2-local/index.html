@@ -72,7 +72,7 @@
     body.tab-focused-flash .hero{outline:4px solid #e08d12;outline-offset:6px;border-radius:14px}
     @media(max-width:760px){.batch-row{align-items:stretch}.batch-row .actions{width:100%}.batch-row .actions button{flex:1 1 auto}}
   </style>
-  <script defer src="app.js?v=local-v2-rapidocr-56"></script>
+  <script defer src="app.js?v=local-v2-rapidocr-57"></script>
 </head>
 <body>
   <main class="shell">
@@ -122,9 +122,11 @@
           <button class="ghost" id="newBatchBtn" type="button">新建独立批次</button>
           <button class="ghost" id="focusOriginBtn" type="button">聚焦原标签页</button>
           <button id="batchImportBtn" type="button">批量导入识别结果</button>
+          <label class="ghost">本机直接识别后导入<input id="genericDirectInput" type="file" accept="image/*,.pdf,application/pdf" multiple hidden></label>
         </div>
       </div>
       <div class="batch-proof" id="batchProof"></div>
+      <p class="batch-scope-note">「本机直接识别后导入」不安装任何本机程序：电子发票在浏览器里读文字，只有截图和扫描件才识别。换一台电脑打开本页即可用。失败时状态栏写明原因，并且不改主草稿。</p>
     </section>
 
     <section class="grid two">
