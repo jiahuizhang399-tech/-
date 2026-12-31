@@ -25,7 +25,7 @@ let manualSortActive = false;
 let detailSearchKeyword = "";
 let refreshingWechatPreview = false;
 let wechatLongOcrRunning = false;
-const APP_VERSION = "local-v2-rapidocr-57";
+const APP_VERSION = "local-v2-rapidocr-58";
 const legacyDraftKey = draftKey;
 const batchDraftPrefix = "reimbursement-draft-v2:batch:";
 const batchRegistryKey = "reimbursement-batch-registry-v1";
@@ -2201,11 +2201,8 @@ function canvasToBlob(canvas, fallback) { return new Promise((resolve) => canvas
 async function getInvoiceAmounts(file) {
   let pdfText = "";
   try { pdfText = await readPdfText(file); } catch (error) { console.error(error); }
-  const textAmounts = guessInvoiceAmounts(`${pdfText}\n${file.name}`);
+  const textAmounts = guessInvoiceAmounts(pdfText);
   if (textAmounts.length) return textAmounts;
-  const fileNameAmount = findInvoiceFileNameAmount(file.name);
-  if (fileNameAmount) return [fileNameAmount.toFixed(2)];
-
   const regionAmount = await readInvoiceTotalRegion(file);
   return regionAmount ? [regionAmount.toFixed(2)] : [];
 }
@@ -2233,103 +2230,49 @@ async function readInvoiceTotalRegion(file) {
     const blob = await canvasToBlob(crop, new Blob());
     const result = await Tesseract.recognize(blob, "chi_sim+eng");
     const text = result.data.text || "";
-    const amount = findInvoiceRegionAmount(text) || findInvoiceTotalAmount(normalizeInvoiceAmountText(text));
+    const amount = findInvoiceTotalAmount(text);
     if (amount) return amount;
-  }
-  return 0;
-}
-
-function findInvoiceRegionAmount(text) {
-  const normalized = normalizeText(text)
-    .replace(/小\s*写/g, "小写")
-    .replace(/(\d)\s+(?=\d)/g, "$1")
-    .replace(/([¥￥])\s+(?=\d)/g, "$1")
-    .replace(/(\d)\s*([.,])\s*(?=\d)/g, "$1.")
-    .replace(/(\d)\s*([.,])\s*(\d{2})(?!\d)/g, "$1.$3");
-  const patterns = [/小写[\s\S]{0,20}[¥￥]?\s*(\d{1,5}\.\d{2})/, /[¥￥]\s*(\d{1,5}\.\d{2})/];
-  for (const pattern of patterns) {
-    const amount = normalizeAmount((normalized.match(pattern) || [])[1]);
-    if (validInvoiceAmount(amount)) return amount;
   }
   return 0;
 }
 
 function validInvoiceAmount(amount) { return amount > 0 && amount <= 100000; }
 function guessInvoiceAmounts(text) {
-  const t = normalizeInvoiceAmountText(text);
-  const invoiceTotal = findInvoiceTotalAmount(t);
-  if (invoiceTotal) return [invoiceTotal.toFixed(2)];
-
-  const fileNameAmount = findInvoiceFileNameAmount(t);
-  if (fileNameAmount) return [fileNameAmount.toFixed(2)];
-
-  return [];
+  const total = findInvoiceTotalAmount(text);
+  return total ? [total.toFixed(2)] : [];
 }
 
 function findInvoiceTotalAmount(text) {
-  const windows = [];
-  for (const keyword of ["价税合计", "税价合计", "消费合计", "付款合计", "合计小写", "小写", "发票金额"]) {
-    let index = text.indexOf(keyword);
-    while (index >= 0) {
-      windows.push(text.slice(Math.max(0, index - 120), index + 520));
-      index = text.indexOf(keyword, index + keyword.length);
+  const t = normalizeInvoiceAmountText(text);
+  // Accept a numeric amount only immediately after an explicit total label.
+  // Bare 合计、金额 and currency tokens can all refer to tax or net amounts.
+  const amount = '[（(]?[）)]?\\s*[:：]?[ \\t]*[¥￥]?[ \\t]*(\\d{1,6}(?:\\.\\d{1,2})?)(?![\\d.,%％])';
+  const pick = (pattern) => [...new Set([...t.matchAll(pattern)].map(m => normalizeAmount(m[1])).filter(validInvoiceAmount))];
+  const lower = pick(new RegExp('(?:[（(]小写[）)]|合计小写|(?:^|\\s)小写)' + amount, 'g'));
+  if (lower.length) return lower.length === 1 ? lower[0] : 0;
+  const totals = pick(new RegExp('(?:价税合计|税价合计|消费合计|付款合计|发票金额)' + amount, 'g'));
+  if (totals.length) return totals.length === 1 ? totals[0] : 0;
+  // PDF text layers can separate both labels from the values. The formal
+  // uppercase RMB total is independent evidence; never pick a nearby number.
+  if (!/(?:价税合计|税价合计)/.test(t)) return 0;
+  const spelled = [...t.matchAll(/([零〇壹贰叁肆伍陆柒捌玖拾佰仟万]+)[圆元](?:整|正|[零〇]?(?:[壹贰叁肆伍陆柒捌玖]角(?:[壹贰叁肆伍陆柒捌玖]分)?|[壹贰叁肆伍陆柒捌玖]分))/g)];
+  const digits = '零壹贰叁肆伍陆柒捌玖';
+  const values = [...new Set(spelled.map(([full, whole]) => {
+    let group = 0, total = 0, digit = 0;
+    for (const c of whole.replace(/〇/g, '零')) {
+      if (digits.includes(c)) digit = digits.indexOf(c);
+      else if (c === '万') { total += (group + digit) * 10000; group = digit = 0; }
+      else { group += (digit || 1) * ({拾:10, 佰:100, 仟:1000}[c] || 0); digit = 0; }
     }
-  }
-
-  for (const windowText of windows) {
-    const precisePatterns = [
-      /[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]{2,}\s*[¥￥]\s*(\d{1,6}(?:\.\d{1,2})?)/,
-      /(?:价税合计|税价合计)[\s\S]{0,360}[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]{2,}\s*[¥￥]\s*(\d{1,6}(?:\.\d{1,2})?)/,
-      /(?:价税合计|税价合计)[\s\S]{0,260}[（(]\s*小写\s*[）)]\s*[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
-      /[（(]\s*小写\s*[）)]\s*[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
-    ];
-    for (const pattern of precisePatterns) {
-      const match = windowText.match(pattern);
-      const amount = normalizeAmount(match && match[1]);
-      if (validInvoiceAmount(amount)) return amount;
-    }
-  }
-
-  const patterns = [
-    /[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]+\s*[¥￥]?\s*(\d{1,5}\.\d{2})/,
-    /(\d{1,5}\.\d{2})\s*[¥￥]?\s*[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]+/,
-    /(?:消费合计|付款合计|价税合计|税价合计|合计小写|小写)[^\d¥￥]{0,24}[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
-    /(?:价税合计|税价合计|合计小写|小写)[\s\S]{0,120}[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
-    /[¥￥]\s*(\d{1,5}\.\d{2})/,
-    /(?:合计|总计|金额)[^\d¥￥]{0,30}[¥￥]?\s*(\d{1,5}\.\d{2})/,
-  ];
-
-  for (const windowText of windows) {
-    for (const pattern of patterns) {
-      const match = windowText.match(pattern);
-      const amount = normalizeAmount(match && match[1]);
-      if (/税率|单价|数量/.test(windowText.slice(Math.max(0, (match?.index || 0) - 20), (match?.index || 0) + 40))) continue;
-      if (validInvoiceAmount(amount)) return amount;
-    }
-  }
-  return 0;
+    const fraction = unit => { const m = full.match(new RegExp('([壹贰叁肆伍陆柒捌玖])' + unit)); return m ? digits.indexOf(m[1]) : 0; };
+    return (Math.round((total + group + digit) * 100) + fraction('角') * 10 + fraction('分')) / 100;
+  }).filter(validInvoiceAmount))];
+  return values.length === 1 ? values[0] : 0;
 }
 
-function findInvoiceFileNameAmount(text) {
-  const name = String(text || "").split(/[\\/]/).pop();
-  const patterns = [
-    /发票金额\s*(\d{1,6}(?:\.\d{1,2})?)\s*(?:元|圆)?/,
-    /_(\d{1,6}(?:\.\d{1,2})?)\s*(?:元|圆)?_/,
-    /\+(\d{1,6}(?:\.\d{1,2})?)\s*元/,
-    /^(\d{1,6}(?:\.\d{1,2})?)\s*(?:[（(]\s*\d+\s*[）)])?\.pdf$/i,
-    /^(\d{1,6}(?:\.\d{1,2})?)[\u4e00-\u9fa5]/,
-  ];
-  for (const pattern of patterns) {
-    const match = name.match(pattern);
-    const amount = normalizeAmount(match && match[1]);
-    if (validInvoiceAmount(amount)) return amount;
-  }
-  return 0;
-}
 function normalizeInvoiceAmountText(text) {
   return normalizeText(text)
     .replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, "$1")
-    .replace(/(\d)\s+(?=\d)/g, "$1")
     .replace(/(\d),(?=\d{3}(?:\D|$))/g, "$1")
     .replace(/([¥￥])\s+(?=\d)/g, "$1")
     .replace(/(\d)\s*([.,])\s*(?=\d)/g, "$1.")
