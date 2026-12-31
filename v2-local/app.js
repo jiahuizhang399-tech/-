@@ -25,7 +25,8 @@ let manualSortActive = false;
 let detailSearchKeyword = "";
 let refreshingWechatPreview = false;
 let wechatLongOcrRunning = false;
-const APP_VERSION = "local-v2-rapidocr-57";
+const APP_VERSION = "local-v2-rapidocr-59";
+let invoiceUploadRunning = false;
 const legacyDraftKey = draftKey;
 const batchDraftPrefix = "reimbursement-draft-v2:batch:";
 const batchRegistryKey = "reimbursement-batch-registry-v1";
@@ -1779,31 +1780,132 @@ async function imageFileToAmountPreviewDataUrl(file, box, ocrWidth, ocrHeight) {
 function clamp(value, min, max) { return Math.max(min, Math.min(max, value)); }
 
 async function handleInvoiceFiles(fileList) {
-  const files = Array.from(fileList || []).filter((file) => file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf"));
-  if (!files.length) return setStatus("请选择 PDF 发票文件。安卓文件选择器如不能多选，可重复点击上传发票 PDF 逐个追加。");
+  if (invoiceUploadRunning) return;
+  const files = Array.from(fileList || []).filter((file) => file.type === "application/pdf" || /\.pdf$/i.test(file.name));
+  if (!files.length) return setStatus("请选择发票 PDF。手机如果不能多选，可以分次上传。");
+  if (!batchReady || restoringDraft) return setStatus("请等当前批次加载完成再上传发票。");
   if (!window.pdfjsLib) return setStatus("PDF 解析组件还没有加载完成，请稍后再上传发票。");
   window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
-  let matched = 0;
-  let reuploaded = 0;
-  const failed = [];
-  for (const file of files) {
-    setStatus(`正在识别发票：${file.name}`);
-    try {
-      const amounts = await getInvoiceAmounts(file);
-      const result = matchInvoiceToItem(file, amounts);
-      if (result === "reupload") reuploaded += 1;
-      else if (result === "matched") matched += 1;
-      else failed.push(`${file.name}: 发票金额 ${amounts.join("、") || "未识别"}，${amounts.length ? "未找到同金额明细" : "也没有同名需重传记录"}`);
-    } catch (error) {
-      console.error(error);
-      failed.push(`${file.name}: 解析失败`);
+  invoiceUploadRunning = invoiceBatchInput.disabled = true;
+  const originalItems = items;
+  const batchId = currentBatchId;
+  const startedEmpty = items.length === 0;
+  const sameBatch = () => batchReady && !restoringDraft && currentBatchId === batchId && items === originalItems;
+  const parsed = [], failed = [], pending = [];
+  let matched = 0, reuploaded = 0, generated = 0, skipped = 0, duplicates = 0, missingAmount = 0;
+  try {
+    for (const [index, file] of files.entries()) {
+      if (!sameBatch()) return setStatus("明细或批次已切换，本次发票未写入。请在目标批次重新上传。");
+      setStatus(`正在识别发票 ${index + 1}/${files.length}：${file.name}`);
+      try {
+        parsed.push({ file, ...await readBatchInvoice(file) });
+      } catch (error) {
+        console.error(error);
+        failed.push(file.name);
+      }
     }
+    if (!sameBatch()) return setStatus("明细或批次已切换，本次发票未写入。请在目标批次重新上传。");
+    syncTableControlsToItems();
+    const autoCreate = startedEmpty && items.length === 0;
+    const originalRows = [...items];
+    const seen = new Set();
+    const fileKey = (file) => JSON.stringify([normalizedInvoiceName(file.name), file.size, file.lastModified]);
+    for (const row of originalRows) for (const entry of invoiceEntries(row)) if (entry.file) seen.add(fileKey(entry.file));
+    const create = (entry) => {
+      addInvoiceDetail(entry);
+      generated += 1;
+      if (!entry.amount) missingAmount += 1;
+    };
+    for (const entry of parsed) {
+      const key = fileKey(entry.file);
+      if (seen.has(key)) { duplicates += 1; continue; }
+      seen.add(key);
+      const reuploadTarget = findInvoiceReuploadTarget(entry.file);
+      if (reuploadTarget) {
+        replaceInvoiceEntry(reuploadTarget, entry.file, entry.amount);
+        reuploaded += 1;
+        continue;
+      }
+      if (autoCreate) { create(entry); continue; }
+      const sameAmountRows = entry.amount ? originalRows.filter((row) => row.amount !== "" && sameAmount(row.amount, entry.amount)) : [];
+      const target = sameAmountRows.length === 1 && !invoiceEntries(sameAmountRows[0]).length ? sameAmountRows[0] : null;
+      if (target) {
+        addInvoiceToItem(target, entry.file, entry.amount);
+        matched += 1;
+      } else {
+        const reason = !entry.amount ? "未识别到发票金额" : sameAmountRows.length > 1 ? "有多条同金额明细，无法确定" : sameAmountRows.length ? "同金额明细已有发票" : "没有同金额明细";
+        pending.push({ ...entry, reason });
+      }
+    }
+    if (matched || reuploaded || generated) { markDirtyAndSave(); renderAll(); }
+    if (pending.length) {
+      setStatus(`发票识别完成：${pending.length} 份未匹配，请确认是否新增明细。`);
+      const selected = await confirmNewInvoiceDetails(pending);
+      if (!sameBatch()) return setStatus("明细或批次已切换，未生成新明细。请在目标批次重新上传。");
+      selected.forEach(create);
+      skipped = pending.length - selected.length;
+      if (selected.length) { markDirtyAndSave(); renderAll(); }
+    }
+    const summary = [`自动匹配 ${matched} 份`, `补回 ${reuploaded} 份`, `新建 ${generated} 条`];
+    if (missingAmount) summary.push(`${missingAmount} 条金额待填写`);
+    if (skipped) summary.push(`${skipped} 份未新增`);
+    if (duplicates) summary.push(`跳过重复文件 ${duplicates} 份`);
+    if (failed.length) summary.push(`${failed.length} 份 PDF 无法读取：${failed.slice(0, 3).join('、')}${failed.length > 3 ? ' 等' : ''}`);
+    setStatus(`发票处理完成：${summary.join('；')}。`);
+  } finally {
+    invoiceBatchInput.value = "";
+    invoiceUploadRunning = invoiceBatchInput.disabled = false;
   }
-  invoiceBatchInput.value = "";
-  if (matched || reuploaded) markDirtyAndSave();
-  renderAll();
-  const summary = `发票处理完成：新匹配 ${matched} 份，重传补回 ${reuploaded} 份，未匹配 ${failed.length} 份。`;
-  setStatus(failed.length ? `${summary} 未匹配列表：${failed.join("；")}` : summary);
+}
+
+async function readBatchInvoice(file) {
+  const text = await readPdfText(file);
+  const amountFromText = guessInvoiceAmounts(text)[0];
+  const fallbackAmount = amountFromText ? 0 : await readInvoiceTotalRegion(file).catch((error) => { console.error(error); return 0; });
+  const amount = amountFromText || (fallbackAmount ? fallbackAmount.toFixed(2) : "");
+  const compact = text.replace(/[\s\u3000]+/g, "");
+  const dateParts = compact.match(/开票日期[:：]?(20\d{2})[年./-](\d{1,2})[月./-](\d{1,2})(?:日|(?=\D|$))/);
+  const date = dateParts ? normalizeDateParts(...dateParts.slice(1).map(Number)) : "";
+  const product = compact.match(/[*＊][^*＊\d]{1,24}[*＊]([\p{Script=Han}A-Za-z（）()·]{2,30})/u)?.[1] || "";
+  const seller = compact.match(/销[售方]{1,2}(?:信息)?[:：]?名称[:：]?([^:：]{2,55}?)(?=统一社会信用代码|纳税人识别号)/)?.[1] || "";
+  const description = product || seller || file.name.replace(/\.pdf$/i, "");
+  const category = guessCategory(normalizeText(`${product} ${seller} ${file.name}`).toLowerCase());
+  return { amount, date, description, category };
+}
+
+function addInvoiceDetail(entry) {
+  const item = { id: crypto.randomUUID(), sortOrder: nextSortOrder(), fileName: "", imageUrl: "", screenshotPreviewUrl: "",
+    rawText: `由发票 PDF 生成：${entry.file.name}`, date: entry.date, ...entry.category, amount: entry.amount,
+    screenshotAmount: "", description: entry.description, invoiceFiles: [], invoiceLink: "", invoice: "有票", source: "invoice-pdf" };
+  addInvoiceToItem(item, entry.file, entry.amount);
+  items.push(item);
+}
+
+function confirmNewInvoiceDetails(entries) {
+  const dialog = $("#invoiceConfirmDialog");
+  const list = $("#invoiceConfirmList");
+  const form = dialog.querySelector("form");
+  const submit = $("#invoiceConfirmSubmit");
+  $("#invoiceConfirmSummary").textContent = `${entries.length} 份发票未能自动匹配。勾选要新建明细的发票；不确定的可以先跳过。`;
+  list.innerHTML = entries.map((entry, index) => `<label class="invoice-confirm-entry"><input type="checkbox" value="${index}"><span><strong>${escapeHtml(entry.file.name)}</strong><small>${escapeHtml(entry.reason)} · ${entry.amount ? `¥${escapeHtml(entry.amount)}` : '金额待填写'}${entry.date ? ` · 开票日期 ${escapeHtml(entry.date)}` : ''}</small></span></label>`).join("");
+  const selection = () => Array.from(list.querySelectorAll("input:checked"), (input) => entries[Number(input.value)]);
+  const refresh = () => { const count = selection().length; submit.disabled = !count; submit.textContent = count ? `新增 ${count} 条明细` : "新增所选明细"; };
+  const selectAll = () => { list.querySelectorAll("input").forEach((input) => { input.checked = true; }); refresh(); };
+  return new Promise((resolve) => {
+    list.addEventListener("change", refresh);
+    $("#invoiceSelectAll").addEventListener("click", selectAll);
+    dialog.addEventListener("close", () => {
+      const selected = dialog.returnValue === "create" ? selection() : [];
+      list.removeEventListener("change", refresh);
+      $("#invoiceSelectAll").removeEventListener("click", selectAll);
+      form.reset();
+      list.replaceChildren();
+      resolve(selected);
+    }, { once: true });
+    dialog.returnValue = "skip";
+    refresh();
+    dialog.showModal();
+  });
 }
 
 function addManualItem() {
@@ -2201,16 +2303,25 @@ function canvasToBlob(canvas, fallback) { return new Promise((resolve) => canvas
 async function getInvoiceAmounts(file) {
   let pdfText = "";
   try { pdfText = await readPdfText(file); } catch (error) { console.error(error); }
-  const textAmounts = guessInvoiceAmounts(`${pdfText}\n${file.name}`);
+  const textAmounts = guessInvoiceAmounts(pdfText);
   if (textAmounts.length) return textAmounts;
-  const fileNameAmount = findInvoiceFileNameAmount(file.name);
-  if (fileNameAmount) return [fileNameAmount.toFixed(2)];
-
   const regionAmount = await readInvoiceTotalRegion(file);
   return regionAmount ? [regionAmount.toFixed(2)] : [];
 }
 
-async function readPdfText(file) { const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise; const pages = []; for (let i = 1; i <= pdf.numPages; i += 1) { const page = await pdf.getPage(i); const text = await page.getTextContent(); pages.push(text.items.map((item) => item.str).join(" ")); } return pages.join("\n"); }
+async function readPdfText(file) {
+  const task = window.pdfjsLib.getDocument({ data: await file.arrayBuffer() });
+  try {
+    const pdf = await task.promise;
+    const pages = [];
+    for (let i = 1; i <= pdf.numPages; i += 1) {
+      const page = await pdf.getPage(i);
+      const text = await page.getTextContent();
+      pages.push(text.items.map((item) => item.str).join(" "));
+    }
+    return pages.join("\n");
+  } finally { await task.destroy(); }
+}
 
 async function readInvoiceTotalRegion(file) {
   if (!window.Tesseract) return 0;
@@ -2233,103 +2344,49 @@ async function readInvoiceTotalRegion(file) {
     const blob = await canvasToBlob(crop, new Blob());
     const result = await Tesseract.recognize(blob, "chi_sim+eng");
     const text = result.data.text || "";
-    const amount = findInvoiceRegionAmount(text) || findInvoiceTotalAmount(normalizeInvoiceAmountText(text));
+    const amount = findInvoiceTotalAmount(text);
     if (amount) return amount;
-  }
-  return 0;
-}
-
-function findInvoiceRegionAmount(text) {
-  const normalized = normalizeText(text)
-    .replace(/小\s*写/g, "小写")
-    .replace(/(\d)\s+(?=\d)/g, "$1")
-    .replace(/([¥￥])\s+(?=\d)/g, "$1")
-    .replace(/(\d)\s*([.,])\s*(?=\d)/g, "$1.")
-    .replace(/(\d)\s*([.,])\s*(\d{2})(?!\d)/g, "$1.$3");
-  const patterns = [/小写[\s\S]{0,20}[¥￥]?\s*(\d{1,5}\.\d{2})/, /[¥￥]\s*(\d{1,5}\.\d{2})/];
-  for (const pattern of patterns) {
-    const amount = normalizeAmount((normalized.match(pattern) || [])[1]);
-    if (validInvoiceAmount(amount)) return amount;
   }
   return 0;
 }
 
 function validInvoiceAmount(amount) { return amount > 0 && amount <= 100000; }
 function guessInvoiceAmounts(text) {
-  const t = normalizeInvoiceAmountText(text);
-  const invoiceTotal = findInvoiceTotalAmount(t);
-  if (invoiceTotal) return [invoiceTotal.toFixed(2)];
-
-  const fileNameAmount = findInvoiceFileNameAmount(t);
-  if (fileNameAmount) return [fileNameAmount.toFixed(2)];
-
-  return [];
+  const total = findInvoiceTotalAmount(text);
+  return total ? [total.toFixed(2)] : [];
 }
 
 function findInvoiceTotalAmount(text) {
-  const windows = [];
-  for (const keyword of ["价税合计", "税价合计", "消费合计", "付款合计", "合计小写", "小写", "发票金额"]) {
-    let index = text.indexOf(keyword);
-    while (index >= 0) {
-      windows.push(text.slice(Math.max(0, index - 120), index + 520));
-      index = text.indexOf(keyword, index + keyword.length);
+  const t = normalizeInvoiceAmountText(text);
+  // Accept a numeric amount only immediately after an explicit total label.
+  // Bare 合计、金额 and currency tokens can all refer to tax or net amounts.
+  const amount = '[（(]?[）)]?\\s*[:：]?[ \\t]*[¥￥]?[ \\t]*(\\d{1,6}(?:\\.\\d{1,2})?)(?![\\d.,%％])';
+  const pick = (pattern) => [...new Set([...t.matchAll(pattern)].map(m => normalizeAmount(m[1])).filter(validInvoiceAmount))];
+  const lower = pick(new RegExp('(?:[（(]小写[）)]|合计小写|(?:^|\\s)小写)' + amount, 'g'));
+  if (lower.length) return lower.length === 1 ? lower[0] : 0;
+  const totals = pick(new RegExp('(?:价税合计|税价合计|消费合计|付款合计|发票金额)' + amount, 'g'));
+  if (totals.length) return totals.length === 1 ? totals[0] : 0;
+  // PDF text layers can separate both labels from the values. The formal
+  // uppercase RMB total is independent evidence; never pick a nearby number.
+  if (!/(?:价税合计|税价合计)/.test(t)) return 0;
+  const spelled = [...t.matchAll(/([零〇壹贰叁肆伍陆柒捌玖拾佰仟万]+)[圆元](?:整|正|[零〇]?(?:[壹贰叁肆伍陆柒捌玖]角(?:[壹贰叁肆伍陆柒捌玖]分)?|[壹贰叁肆伍陆柒捌玖]分))/g)];
+  const digits = '零壹贰叁肆伍陆柒捌玖';
+  const values = [...new Set(spelled.map(([full, whole]) => {
+    let group = 0, total = 0, digit = 0;
+    for (const c of whole.replace(/〇/g, '零')) {
+      if (digits.includes(c)) digit = digits.indexOf(c);
+      else if (c === '万') { total += (group + digit) * 10000; group = digit = 0; }
+      else { group += (digit || 1) * ({拾:10, 佰:100, 仟:1000}[c] || 0); digit = 0; }
     }
-  }
-
-  for (const windowText of windows) {
-    const precisePatterns = [
-      /[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]{2,}\s*[¥￥]\s*(\d{1,6}(?:\.\d{1,2})?)/,
-      /(?:价税合计|税价合计)[\s\S]{0,360}[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]{2,}\s*[¥￥]\s*(\d{1,6}(?:\.\d{1,2})?)/,
-      /(?:价税合计|税价合计)[\s\S]{0,260}[（(]\s*小写\s*[）)]\s*[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
-      /[（(]\s*小写\s*[）)]\s*[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
-    ];
-    for (const pattern of precisePatterns) {
-      const match = windowText.match(pattern);
-      const amount = normalizeAmount(match && match[1]);
-      if (validInvoiceAmount(amount)) return amount;
-    }
-  }
-
-  const patterns = [
-    /[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]+\s*[¥￥]?\s*(\d{1,5}\.\d{2})/,
-    /(\d{1,5}\.\d{2})\s*[¥￥]?\s*[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]+/,
-    /(?:消费合计|付款合计|价税合计|税价合计|合计小写|小写)[^\d¥￥]{0,24}[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
-    /(?:价税合计|税价合计|合计小写|小写)[\s\S]{0,120}[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
-    /[¥￥]\s*(\d{1,5}\.\d{2})/,
-    /(?:合计|总计|金额)[^\d¥￥]{0,30}[¥￥]?\s*(\d{1,5}\.\d{2})/,
-  ];
-
-  for (const windowText of windows) {
-    for (const pattern of patterns) {
-      const match = windowText.match(pattern);
-      const amount = normalizeAmount(match && match[1]);
-      if (/税率|单价|数量/.test(windowText.slice(Math.max(0, (match?.index || 0) - 20), (match?.index || 0) + 40))) continue;
-      if (validInvoiceAmount(amount)) return amount;
-    }
-  }
-  return 0;
+    const fraction = unit => { const m = full.match(new RegExp('([壹贰叁肆伍陆柒捌玖])' + unit)); return m ? digits.indexOf(m[1]) : 0; };
+    return (Math.round((total + group + digit) * 100) + fraction('角') * 10 + fraction('分')) / 100;
+  }).filter(validInvoiceAmount))];
+  return values.length === 1 ? values[0] : 0;
 }
 
-function findInvoiceFileNameAmount(text) {
-  const name = String(text || "").split(/[\\/]/).pop();
-  const patterns = [
-    /发票金额\s*(\d{1,6}(?:\.\d{1,2})?)\s*(?:元|圆)?/,
-    /_(\d{1,6}(?:\.\d{1,2})?)\s*(?:元|圆)?_/,
-    /\+(\d{1,6}(?:\.\d{1,2})?)\s*元/,
-    /^(\d{1,6}(?:\.\d{1,2})?)\s*(?:[（(]\s*\d+\s*[）)])?\.pdf$/i,
-    /^(\d{1,6}(?:\.\d{1,2})?)[\u4e00-\u9fa5]/,
-  ];
-  for (const pattern of patterns) {
-    const match = name.match(pattern);
-    const amount = normalizeAmount(match && match[1]);
-    if (validInvoiceAmount(amount)) return amount;
-  }
-  return 0;
-}
 function normalizeInvoiceAmountText(text) {
   return normalizeText(text)
     .replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, "$1")
-    .replace(/(\d)\s+(?=\d)/g, "$1")
     .replace(/(\d),(?=\d{3}(?:\D|$))/g, "$1")
     .replace(/([¥￥])\s+(?=\d)/g, "$1")
     .replace(/(\d)\s*([.,])\s*(?=\d)/g, "$1.")
@@ -2624,7 +2681,7 @@ async function runGenericDirectImport(fileList) {
 }
 
 window.__reimbGetState = () => ({ appVersion: APP_VERSION, batchId: currentBatchId || "main", batchLabel: currentBatchLabel, batchReady, link: buildBatchUrl(currentBatchId || "main"), count: items.length, total: Number(sumAmount(items).toFixed(2)), verified: !!batchVerifiedInfo?.ok, items: items.map((item) => ({ id: item.id, date: item.date, amount: item.amount, description: item.description, fileName: item.fileName, invoiceNames: invoiceEntries(item).map((e) => e.name), invoiceUrls: invoiceEntries(item).map((e) => !!e.url), screenshot: !!item.imageUrl })) });
-function renderTable() { tableBody.innerHTML = ""; if (!items.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">还没有明细。上传付款截图后会自动生成待确认行。</td></tr>`; return; } refreshWechatLongshotPreviews(); const ordered = filteredDetailItems(); if (!ordered.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">没有找到匹配“${escapeHtml(detailSearchKeyword)}”的明细。清空搜索框可恢复全部。</td></tr>`; return; } for (const item of ordered) { const row = document.createElement("tr"); row.dataset.rowId = item.id; const invoiceStatus = hasInvoice(item); row.innerHTML = `<td><input type="date" value="${escapeHtml(item.date)}" data-id="${item.id}" data-field="date"></td><td>${categorySelect(item)}</td><td><input value="${escapeHtml(item.type)}" data-id="${item.id}" data-field="type"></td><td><input class="${item.amount ? "" : "needs-check"}" type="number" step="0.01" value="${escapeHtml(item.amount)}" placeholder="待填写" data-id="${item.id}" data-field="amount"></td><td><textarea data-id="${item.id}" data-field="description">${escapeHtml(item.description)}</textarea></td><td class="${invoiceStatus === "有票" ? "invoice-yes" : "invoice-no"}">${invoiceStatus}</td><td>${invoiceCell(item)}</td><td>${screenshotCell(item)}</td><td><div class="row-actions"><button class="delete" data-delete="${item.id}">删除本条</button><button class="drag-handle" type="button" data-drag-handle="${item.id}" aria-label="拖动调整顺序">拖动</button></div></td>`; tableBody.appendChild(row); } bindTableEvents(); }
+function renderTable() { tableBody.innerHTML = ""; if (!items.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">还没有明细。上传付款截图或发票 PDF，即可生成待确认明细。</td></tr>`; return; } refreshWechatLongshotPreviews(); const ordered = filteredDetailItems(); if (!ordered.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">没有找到匹配“${escapeHtml(detailSearchKeyword)}”的明细。清空搜索框可恢复全部。</td></tr>`; return; } for (const item of ordered) { const row = document.createElement("tr"); row.dataset.rowId = item.id; const invoiceStatus = hasInvoice(item); row.innerHTML = `<td><input type="date" value="${escapeHtml(item.date)}" data-id="${item.id}" data-field="date"></td><td>${categorySelect(item)}</td><td><input value="${escapeHtml(item.type)}" data-id="${item.id}" data-field="type"></td><td><input class="${item.amount ? "" : "needs-check"}" type="number" step="0.01" value="${escapeHtml(item.amount)}" placeholder="待填写" data-id="${item.id}" data-field="amount"></td><td><textarea data-id="${item.id}" data-field="description">${escapeHtml(item.description)}</textarea></td><td class="${invoiceStatus === "有票" ? "invoice-yes" : "invoice-no"}">${invoiceStatus}</td><td>${invoiceCell(item)}</td><td>${screenshotCell(item)}</td><td><div class="row-actions"><button class="delete" data-delete="${item.id}">删除本条</button><button class="drag-handle" type="button" data-drag-handle="${item.id}" aria-label="拖动调整顺序">拖动</button></div></td>`; tableBody.appendChild(row); } bindTableEvents(); }
 function filterDetailRows() { syncTableControlsToItems(); detailSearchKeyword = normalizeText(detailSearchInput?.value || "").trim().toLowerCase(); renderTable(); if (detailSearchKeyword) setStatus(`已筛选出 ${filteredDetailItems().length} 条匹配明细。清空搜索框可恢复全部。`); }
 function filteredDetailItems() { const ordered = sortedItems(); return detailSearchKeyword ? ordered.filter((entry) => detailSearchText(entry, detailSearchKeyword).includes(detailSearchKeyword)) : ordered; }
 function searchDetailRow() { detailSearchKeyword = normalizeText(detailSearchInput?.value || "").trim().toLowerCase(); if (!detailSearchKeyword) { renderTable(); detailSearchInput?.focus(); return setStatus("请输入要搜索的明细文字、金额或日期。"); } syncTableControlsToItems(); renderTable(); const item = filteredDetailItems()[0]; if (!item) return setStatus(`没有找到包含“${detailSearchKeyword}”的明细。`); const row = tableBody.querySelector(`tr[data-row-id="${CSS.escape(item.id)}"]`); if (!row) return; tableBody.querySelectorAll("tr.search-hit").forEach((entry) => entry.classList.remove("search-hit")); row.classList.add("search-hit"); row.scrollIntoView({ behavior: "smooth", block: "center" }); setTimeout(() => { const control = row.querySelector('[data-field="description"]') || row.querySelector("input,select,textarea"); if (control) { control.focus(); if (control.select) control.select(); } }, 350); setStatus(`已定位到匹配明细：${item.description || item.amount || item.date || item.fileName || detailSearchKeyword}`); }
@@ -2705,7 +2762,7 @@ function applySortOrder(ordered) { ordered.forEach((item, index) => { item.sortO
 function sortValue(item) { return Number(item.sortOrder || 0) || Number.MAX_SAFE_INTEGER; }
 function nextSortOrder() { return items.reduce((max, item) => Math.max(max, Number(item.sortOrder || 0)), 0) + 1; }
 function dateSortValue(value) { const date = Date.parse(String(value || "").replace(/\//g, "-")); return Number.isFinite(date) ? date : Number.MAX_SAFE_INTEGER; }
-function exportRows() { syncTableControlsToItems(); const project = $("#projectInput").value.trim(); const person = $("#personInput").value.trim(); return previewOrderedItems().map((item, index) => ({ 序号: index + 1, 关联项目编号: project, 报销人: person, 日期: item.date, 一级费用类别: item.category, 费用类型: item.type, 金额: Number(item.amount || 0), 费用说明: item.description, 是否有发票: hasInvoice(item), 发票PDF文件名: invoiceEntries(item).map((entry) => entry.name).filter(Boolean).join("、"), 发票识别金额: invoiceEntries(item).map((entry) => entry.amount).filter(Boolean).join("、"), 发票链接: item.invoiceLink || "", 付款截图文件名: item.fileName, 备注: "由付款截图识别整理" })); }
+function exportRows() { syncTableControlsToItems(); const project = $("#projectInput").value.trim(); const person = $("#personInput").value.trim(); return previewOrderedItems().map((item, index) => ({ 序号: index + 1, 关联项目编号: project, 报销人: person, 日期: item.date, 一级费用类别: item.category, 费用类型: item.type, 金额: Number(item.amount || 0), 费用说明: item.description, 是否有发票: hasInvoice(item), 发票PDF文件名: invoiceEntries(item).map((entry) => entry.name).filter(Boolean).join("、"), 发票识别金额: invoiceEntries(item).map((entry) => entry.amount).filter(Boolean).join("、"), 发票链接: item.invoiceLink || "", 付款截图文件名: item.fileName, 备注: item.source === "invoice-pdf" ? "由发票 PDF 生成" : "由付款截图识别整理" })); }
 function exportCsv() { if (!validateExportMeta()) return; if (!items.length) return setStatus("没有可导出的明细。"); const rows = exportRows(); const headers = Object.keys(rows[0]); const csv = [headers.join(",")].concat(rows.map((row) => headers.map((key) => csvCell(row[key])).join(","))).join("\n"); downloadBlob(new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8" }), `${exportBaseFileName("报销明细")}-报销明细.csv`); }
 function exportXlsx() { if (!validateExportMeta()) return; if (!items.length) return setStatus("没有可导出的明细。"); prepareCurrentStateForExport(); const wb = XLSX.utils.book_new(); const rows = buildTemplateRows(); const ws = XLSX.utils.aoa_to_sheet(rows); ws["!merges"] = [{ s: { r: 1, c: 2 }, e: { r: 1, c: 3 } }]; ws["!cols"] = [{ wch: 9.16 }, { wch: 16.66 }, { wch: 11.83 }, { wch: 11 }, { wch: 88.83 }, { hidden: true }]; ws["!rows"] = Array.from({ length: rows.length }, (_, index) => ({ hpt: index === 0 ? 35.25 : 18 })); applyTemplateSheetStyle(ws); XLSX.utils.book_append_sheet(wb, ws, "Sheet1"); const fileName = `${exportBaseFileName("报销明细")}-报销明细.xlsx`; XLSX.writeFile(wb, fileName); markExportDone(fileName); }
 

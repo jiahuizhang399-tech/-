@@ -72,31 +72,79 @@
     body.tab-focused-flash .hero{outline:4px solid #e08d12;outline-offset:6px;border-radius:14px}
     @media(max-width:760px){.batch-row{align-items:stretch}.batch-row .actions{width:100%}.batch-row .actions button{flex:1 1 auto}}
   </style>
-  <script defer src="app.js?v=local-v2-rapidocr-58"></script>
+  <style>
+    body .top-work .upload-panel{height:auto;grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:12px;align-items:stretch}
+    body .top-work .project-fields{grid-column:1/-1;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+    .upload-panel .drop-zone{display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;min-width:0;min-height:156px;padding:13px 12px;text-align:left;gap:8px}
+    .upload-panel .drop-zone:focus-within{outline:2px solid var(--brand);outline-offset:2px}
+    .upload-panel .drop-copy{pointer-events:none;min-width:0;position:relative;z-index:2}
+    .upload-panel .drop-copy strong{font-size:16px;line-height:1.35}
+    .upload-panel .drop-copy span{font-size:13px;line-height:1.55;margin-top:6px;overflow-wrap:anywhere}
+    .upload-panel .drop-zone input[type=file]{width:100%;height:100%;z-index:1}
+    .upload-panel .source-drop-zone .memo-paste-btn{position:relative;z-index:3;margin-top:auto;padding:5px 8px;font-size:12px;line-height:1.3;max-width:100%}
+    body .top-work #statusBar{height:auto!important;min-height:49px;max-height:none;margin:0}
+    #invoiceConfirmDialog{box-sizing:border-box;width:min(640px,calc(100% - 24px));max-height:calc(100dvh - 24px);border:1px solid var(--line);border-radius:20px;padding:18px;background:var(--card);color:var(--ink)}
+    #invoiceConfirmDialog::backdrop{background:rgba(24,31,31,.55)}
+    #invoiceConfirmSummary{margin:8px 0 12px;color:var(--muted);line-height:1.55}
+    #invoiceConfirmList{max-height:42vh;overflow:auto;margin-top:8px;border:1px solid var(--line);border-radius:10px}
+    .invoice-confirm-entry{display:grid;grid-template-columns:20px minmax(0,1fr);align-items:start;gap:10px;padding:10px;border-bottom:1px solid var(--line);cursor:pointer}
+    .invoice-confirm-entry:last-child{border-bottom:0}.invoice-confirm-entry input{width:16px;height:16px;margin:2px 0 0;accent-color:var(--brand)}
+    .invoice-confirm-entry strong{display:block;overflow-wrap:anywhere;color:var(--ink)}.invoice-confirm-entry small{display:block;margin-top:3px;color:var(--muted)}
+    .invoice-confirm-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;margin-top:12px}.invoice-confirm-actions button:disabled{opacity:.5;cursor:default}
+    @media(max-width:1120px){body .top-work .upload-panel{grid-template-columns:repeat(2,minmax(0,1fr))!important}.upload-panel .drop-zone{min-height:138px!important}}
+    @media(max-width:480px){.upload-panel .drop-zone{min-height:146px!important;padding:10px 8px}.upload-panel .drop-copy strong{font-size:14px}.upload-panel .drop-copy span{font-size:12px}}
+  </style>
+  <script defer src="app.js?v=local-v2-rapidocr-59"></script>
 </head>
 <body>
   <main class="shell">
     <section class="app-layout">
     <section class="top-layout">
       <section class="hero">
-        <p class="eyebrow">付款截图 -> 发票匹配 -> 报销汇总</p>
+        <p class="eyebrow">上传材料 → 核对明细 → 导出报销单</p>
         <h1>报销截图自动整理</h1>
-        <p class="subhead">上传付款截图和发票 PDF，自动识别净支出金额、商品说明、发票金额，并生成可导出的报销明细。</p>
+        <p class="subhead">上传付款截图、账单或发票，生成报销明细。核对后可导出报销单。</p>
       </section>
 
       <div class="hero-card"><span class="metric" id="totalAmount">0.00</span><span class="metric-label">当前合计金额</span></div>
 
       <div class="top-work">
         <section class="panel upload-panel">
-          <div class="drop-zone source-drop-zone" id="dropZone"><input id="fileInput" type="file" accept="image/*,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple><div class="drop-copy"><strong>上传付款截图 / Word</strong><span>支持图片 OCR、Word 费用文字，以及粘贴备忘录。</span><button type="button" class="memo-paste-btn" id="memoPasteBtn">粘贴备忘录文字</button></div></div>
-          <div class="drop-zone invoice-drop-zone" id="invoiceDropZone"><input id="invoiceBatchInput" type="file" accept="application/pdf,.pdf,*/*" multiple><div class="drop-copy"><strong>上传发票 PDF</strong><span>可多选 PDF；安卓不支持多选时可重复追加。</span></div></div>
-          <div class="drop-zone wechat-drop-zone" id="wechatBillDropZone"><input id="wechatBillInput" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"><div class="drop-copy"><strong>导入微信 / iCost 账单 Excel</strong><span>自动识别格式，只导入支出，排除退款。</span></div></div>
-          <div class="drop-zone wechat-shot-drop-zone" id="wechatShotDropZone"><input id="wechatShotInput" type="file" accept="image/*" multiple><div class="drop-copy"><strong>导入微信账单截图</strong><span>自动裁成单行账单截图。</span></div></div>
+          <div class="drop-zone source-drop-zone" id="dropZone">
+            <input id="fileInput" aria-label="上传付款截图或 Word" type="file" accept="image/*,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple>
+            <div class="drop-copy"><strong>付款截图 / Word</strong><span>识别净支出和费用说明。有退款时，按实付减退款计算。</span></div>
+            <button type="button" class="memo-paste-btn" id="memoPasteBtn">粘贴备忘录文字</button>
+          </div>
+          <div class="drop-zone invoice-drop-zone" id="invoiceDropZone">
+            <input id="invoiceBatchInput" aria-label="上传发票 PDF" type="file" accept="application/pdf,.pdf,*/*" multiple>
+            <div class="drop-copy"><strong>发票 PDF</strong><span>无明细时自动新建；已有明细时按金额匹配，没匹配上的先确认。可分次上传。</span></div>
+          </div>
+          <div class="drop-zone wechat-drop-zone" id="wechatBillDropZone">
+            <input id="wechatBillInput" aria-label="导入微信或 iCost 账单 Excel" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+            <div class="drop-copy"><strong>微信 / iCost 账单</strong><span>上传导出的 Excel，只导入支出，退款记录不单独列入。</span></div>
+          </div>
+          <div class="drop-zone wechat-shot-drop-zone" id="wechatShotDropZone">
+            <input id="wechatShotInput" aria-label="导入微信账单截图" type="file" accept="image/*" multiple>
+            <div class="drop-copy"><strong>微信账单截图</strong><span>按笔拆分截图并生成明细。超长截图需要本机识别服务。</span></div>
+          </div>
           <div class="project-fields"><label>关联项目编号<input id="projectInput" placeholder="如 CSP1991"></label><label>报销人<input id="personInput" placeholder="如 张家辉"></label></div>
         </section>
 
-        <section class="status" id="statusBar">等待上传截图、Word 或备忘录文字。</section>
+        <section class="status" id="statusBar" role="status">请选择一种材料上传，也可以把文件拖到对应的框里。</section>
       </div>
+
+      <dialog id="invoiceConfirmDialog" aria-labelledby="invoiceConfirmTitle">
+        <form method="dialog">
+          <h2 id="invoiceConfirmTitle">未匹配发票：要新增明细吗？</h2>
+          <p id="invoiceConfirmSummary"></p>
+          <button type="button" class="ghost" id="invoiceSelectAll">全选</button>
+          <div id="invoiceConfirmList"></div>
+          <div class="invoice-confirm-actions">
+            <button type="submit" class="ghost" value="skip" autofocus>暂不新增</button>
+            <button type="submit" id="invoiceConfirmSubmit" value="create" disabled>新增所选明细</button>
+          </div>
+        </form>
+      </dialog>
 
       <div class="memo-import-dialog" id="memoImportDialog" hidden>
         <section class="memo-import-card" role="dialog" aria-modal="true" aria-labelledby="memoImportTitle">
