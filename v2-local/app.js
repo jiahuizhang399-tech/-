@@ -1,5 +1,8 @@
 const categories = ["交通费", "差旅费", "餐费", "物料费", "其他费用"];
 const categoryRules = [
+  { category: "交通费", type: "闪送费", words: ["闪送"] },
+  { category: "交通费", type: "快递费", words: ["快递", "寄件", "快件", "寄递", "派件"] },
+  { category: "交通费", type: "租车费", words: ["租车", "自驾租赁", "汽车租赁", "车辆租赁", "小微型客车租赁"] },
   { category: "交通费", type: "加油费", words: ["加油", "油费", "油站", "中石油", "中国石油", "中石化", "中国石化", "便利店"] },
   { category: "交通费", type: "高速费", words: ["高速", "通行费", "通行费用", "通行", "etc", "收费站", "收费所", "停车区", "服务区", "隧道", "公路联网收费", "联网收费", "清分结算"] },
   { category: "交通费", type: "停车费", words: ["停车"] },
@@ -8,7 +11,7 @@ const categoryRules = [
   { category: "交通费", type: "洗车费", words: ["洗车"] },
   { category: "差旅费", type: "住宿费", words: ["酒店", "宾馆", "民宿", "客栈", "住宿", "携程", "去哪儿", "飞猪", "旅店", "公寓"] },
   { category: "餐费", type: "餐费", words: ["餐", "饭", "咖啡", "美食", "luckin", "午餐", "晚饭", "午饭", "麦当劳"] },
-  { category: "物料费", type: "物料采购", words: ["采购", "道具", "设备", "耗材", "快递"] },
+  { category: "物料费", type: "物料采购", words: ["采购", "道具", "设备", "耗材"] },
 ];
 
 let items = [];
@@ -23,9 +26,12 @@ let suppressBeforeUnload = false;
 let draftDbPromise = null;
 let manualSortActive = false;
 let detailSearchKeyword = "";
+let detailReviewFilter = "all";
+let invoiceDateRepairRunning = false;
+const invoiceReadCache = new WeakMap();
 let refreshingWechatPreview = false;
 let wechatLongOcrRunning = false;
-const APP_VERSION = "local-v2-rapidocr-59";
+const APP_VERSION = "local-v2-rapidocr-60";
 let invoiceUploadRunning = false;
 const legacyDraftKey = draftKey;
 const batchDraftPrefix = "reimbursement-draft-v2:batch:";
@@ -94,6 +100,8 @@ if (memoImportDialog) memoImportDialog.addEventListener("click", (event) => { if
 invoiceBatchInput.addEventListener("change", (event) => handleInvoiceFiles(event.target.files));
 invoiceBatchInput.addEventListener("click", () => { invoiceBatchInput.value = ""; });
 if (linkInvoiceFolderBtn) linkInvoiceFolderBtn.addEventListener("click", linkInvoiceFolder);
+$("#repairInvoiceDatesBtn").addEventListener("click", repairInvoiceDates);
+$("#detailReviewFilter").addEventListener("change", (event) => { syncTableControlsToItems(); detailReviewFilter = event.target.value; renderTable(); });
 if (detailSearchBtn) detailSearchBtn.addEventListener("click", searchDetailRow);
 if (detailSearchInput) detailSearchInput.addEventListener("input", filterDetailRows);
 if (detailSearchInput) detailSearchInput.addEventListener("keydown", (event) => { if (event.key === "Enter") searchDetailRow(); });
@@ -1792,13 +1800,14 @@ async function handleInvoiceFiles(fileList) {
   const startedEmpty = items.length === 0;
   const sameBatch = () => batchReady && !restoringDraft && currentBatchId === batchId && items === originalItems;
   const parsed = [], failed = [], pending = [];
-  let matched = 0, reuploaded = 0, generated = 0, skipped = 0, duplicates = 0, missingAmount = 0;
+  const ocr = {};
+  let matched = 0, reuploaded = 0, generated = 0, skipped = 0, duplicates = 0, missingAmount = 0, missingDate = 0, filledDate = 0;
   try {
     for (const [index, file] of files.entries()) {
       if (!sameBatch()) return setStatus("明细或批次已切换，本次发票未写入。请在目标批次重新上传。");
       setStatus(`正在识别发票 ${index + 1}/${files.length}：${file.name}`);
       try {
-        parsed.push({ file, ...await readBatchInvoice(file) });
+        parsed.push({ file, ...await readBatchInvoice(file, ocr) });
       } catch (error) {
         console.error(error);
         failed.push(file.name);
@@ -1815,6 +1824,7 @@ async function handleInvoiceFiles(fileList) {
       addInvoiceDetail(entry);
       generated += 1;
       if (!entry.amount) missingAmount += 1;
+      if (!entry.date) missingDate += 1;
     };
     for (const entry of parsed) {
       const key = fileKey(entry.file);
@@ -1823,6 +1833,7 @@ async function handleInvoiceFiles(fileList) {
       const reuploadTarget = findInvoiceReuploadTarget(entry.file);
       if (reuploadTarget) {
         replaceInvoiceEntry(reuploadTarget, entry.file, entry.amount);
+        if (applyInvoiceMetadata(reuploadTarget, entry, { category: false })) filledDate += 1;
         reuploaded += 1;
         continue;
       }
@@ -1831,23 +1842,26 @@ async function handleInvoiceFiles(fileList) {
       const target = sameAmountRows.length === 1 && !invoiceEntries(sameAmountRows[0]).length ? sameAmountRows[0] : null;
       if (target) {
         addInvoiceToItem(target, entry.file, entry.amount);
+        if (applyInvoiceMetadata(target, entry)) filledDate += 1;
         matched += 1;
       } else {
         const reason = !entry.amount ? "未识别到发票金额" : sameAmountRows.length > 1 ? "有多条同金额明细，无法确定" : sameAmountRows.length ? "同金额明细已有发票" : "没有同金额明细";
         pending.push({ ...entry, reason });
       }
     }
-    if (matched || reuploaded || generated) { markDirtyAndSave(); renderAll(); }
+    if (matched || reuploaded || generated) { renderAll(); markDirtyAndSave(); }
     if (pending.length) {
       setStatus(`发票识别完成：${pending.length} 份未匹配，请确认是否新增明细。`);
       const selected = await confirmNewInvoiceDetails(pending);
       if (!sameBatch()) return setStatus("明细或批次已切换，未生成新明细。请在目标批次重新上传。");
       selected.forEach(create);
       skipped = pending.length - selected.length;
-      if (selected.length) { markDirtyAndSave(); renderAll(); }
+      if (selected.length) { renderAll(); markDirtyAndSave(); }
     }
     const summary = [`自动匹配 ${matched} 份`, `补回 ${reuploaded} 份`, `新建 ${generated} 条`];
     if (missingAmount) summary.push(`${missingAmount} 条金额待填写`);
+    if (missingDate) summary.push(`${missingDate} 条日期待核对`);
+    if (filledDate) summary.push(`按开票日期补齐 ${filledDate} 条`);
     if (skipped) summary.push(`${skipped} 份未新增`);
     if (duplicates) summary.push(`跳过重复文件 ${duplicates} 份`);
     if (failed.length) summary.push(`${failed.length} 份 PDF 无法读取：${failed.slice(0, 3).join('、')}${failed.length > 3 ? ' 等' : ''}`);
@@ -1855,28 +1869,178 @@ async function handleInvoiceFiles(fileList) {
   } finally {
     invoiceBatchInput.value = "";
     invoiceUploadRunning = invoiceBatchInput.disabled = false;
+    await disposeInvoiceOcr(ocr);
   }
 }
 
-async function readBatchInvoice(file) {
-  const text = await readPdfText(file);
-  const amountFromText = guessInvoiceAmounts(text)[0];
-  const fallbackAmount = amountFromText ? 0 : await readInvoiceTotalRegion(file).catch((error) => { console.error(error); return 0; });
-  const amount = amountFromText || (fallbackAmount ? fallbackAmount.toFixed(2) : "");
-  const compact = text.replace(/[\s\u3000]+/g, "");
-  const dateParts = compact.match(/开票日期[:：]?(20\d{2})[年./-](\d{1,2})[月./-](\d{1,2})(?:日|(?=\D|$))/);
-  const date = dateParts ? normalizeDateParts(...dateParts.slice(1).map(Number)) : "";
-  const product = compact.match(/[*＊][^*＊\d]{1,24}[*＊]([\p{Script=Han}A-Za-z（）()·]{2,30})/u)?.[1] || "";
-  const seller = compact.match(/销[售方]{1,2}(?:信息)?[:：]?名称[:：]?([^:：]{2,55}?)(?=统一社会信用代码|纳税人识别号)/)?.[1] || "";
-  const description = product || seller || file.name.replace(/\.pdf$/i, "");
-  const category = guessCategory(normalizeText(`${product} ${seller} ${file.name}`).toLowerCase());
-  return { amount, date, description, category };
+function invoiceDateCandidates(text) {
+  const normalized = String(text || "").normalize("NFKC").replace(/[‐‑‒–—−]/g, "-");
+  const sep = "[ \\t\\r\\n]*";
+  const digit = "[0-9OoIl丨]";
+  const year = `2${sep}[0Oo]${sep}${digit}${sep}${digit}`;
+  const part = `${digit}(?:${sep}${digit})?`;
+  const labeled = new RegExp(`开${sep}票${sep}(?:日${sep}期|时${sep}间)${sep}[:：]?${sep}(?:${year}${sep}[年./-]${sep}${part}${sep}[月./-]${sep}${part}${sep}日?(?![0-9])|20[0-9]{6}(?![0-9]))`, "g");
+  const dates = [...normalized.matchAll(labeled)].map(([value]) => {
+    const date = value.replace(/^.*?(?:日\s*期|时\s*间)\s*[:：]?/s, "").replace(/\s/g, "").replace(/[Oo]/g, "0").replace(/[Il丨]/g, "1");
+    const parts = date.match(/^(20\d\d)[年./-](\d{1,2})[月./-](\d{1,2})日?$/) || date.match(/^(20\d\d)(\d\d)(\d\d)$/);
+    return parts ? normalizeDateParts(...parts.slice(1).map(Number)) : "";
+  });
+  return [...new Set(dates.filter(Boolean))];
+}
+
+function readBatchInvoice(file, ocr) {
+  if (!invoiceReadCache.has(file)) {
+    const pending = inspectInvoicePdf(file, ocr).catch((error) => { invoiceReadCache.delete(file); throw error; });
+    invoiceReadCache.set(file, pending);
+  }
+  return invoiceReadCache.get(file);
+}
+
+async function inspectInvoicePdf(file, sharedOcr, dateOnly = false) {
+  const ocr = sharedOcr || {};
+  const task = window.pdfjsLib.getDocument({ data: await file.arrayBuffer() });
+  try {
+    const pdf = await task.promise;
+    const pages = [];
+    const dates = new Set();
+    const firstPage = await pdf.getPage(1);
+    for (let i = 1; i <= pdf.numPages; i += 1) {
+      const page = i === 1 ? firstPage : await pdf.getPage(i);
+      const { items: tokens } = await page.getTextContent();
+      const flow = tokens.map((token) => token.str || "").join(" ");
+      const visualLines = invoiceVisualLines(tokens);
+      pages.push({ flow, visualLines });
+      for (const date of [...invoiceDateCandidates(flow), ...visualLines.flatMap(invoiceDateCandidates)]) dates.add(date);
+    }
+    const flowText = pages.map((page) => page.flow).join("\n");
+    const visualText = pages.flatMap((page) => page.visualLines).join("\n");
+    let amount = dateOnly ? 0 : findInvoiceTotalAmount(flowText) || findInvoiceTotalAmount(visualText);
+    let ocrText = "";
+    if ((!dates.size || (!dateOnly && !amount)) && window.Tesseract) {
+      try {
+        const fallback = await readInvoiceOcr(firstPage, ocr, !dates.size, !dateOnly && !amount);
+        fallback.dates.forEach((date) => dates.add(date));
+        amount ||= fallback.amount;
+        ocrText = fallback.text;
+      } catch (error) { console.warn("发票 OCR 回退未完成", error); }
+    }
+    const date = dates.size === 1 ? [...dates][0] : "";
+    if (dateOnly) return { date };
+    const compact = (flowText || ocrText).replace(/[\s\u3000]+/g, "");
+    const product = compact.match(/[*＊]([^*＊\d]{1,24})[*＊]([\p{Script=Han}A-Za-z（）()·]{2,30})/u);
+    const seller = compact.match(/销[售方]{1,2}(?:信息)?[:：]?名称[:：]?([^:：]{2,55}?)(?=统一社会信用代码|纳税人识别号)/)?.[1] || "";
+    const description = product?.[2] || seller || file.name.replace(/\.pdf$/i, "");
+    const category = invoiceCategory([product?.[1], product?.[2], seller, file.name], `${flowText}\n${ocrText}\n${visualText}`);
+    return { amount: amount ? amount.toFixed(2) : "", date, description, category };
+  } finally {
+    await task.destroy();
+    if (!sharedOcr) await disposeInvoiceOcr(ocr);
+  }
+}
+
+function invoiceVisualLines(tokens) {
+  const entries = tokens.filter((token) => token.str?.trim() && token.transform).sort((a, b) => b.transform[5] - a.transform[5]);
+  const lines = [];
+  for (const entry of entries) {
+    const y = entry.transform[5], height = entry.height || 8;
+    let line = lines[lines.length - 1];
+    if (!line || Math.abs(line.y - y) > Math.min(6, Math.max(2.5, height * .42))) {
+      line = { y, entries: [] };
+      lines.push(line);
+    }
+    line.entries.push(entry);
+  }
+  return lines.map((line) => line.entries.sort((a, b) => a.transform[4] - b.transform[4]).map((entry) => entry.str).join(" "));
+}
+
+async function disposeInvoiceOcr(ocr) {
+  if (ocr.worker) await ocr.worker.terminate().catch(console.warn);
+}
+
+async function readInvoiceOcr(page, ocr, needDate, needAmount) {
+  const viewport = page.getViewport({ scale: 1 });
+  const scaled = page.getViewport({ scale: Math.min(3.5, 2200 / viewport.width, 3000 / viewport.height) });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.ceil(scaled.width);
+  canvas.height = Math.ceil(scaled.height);
+  await page.render({ canvasContext: canvas.getContext("2d"), viewport: scaled }).promise;
+  const recognize = async (image) => {
+    enhanceCanvas(image);
+    const blob = await canvasToBlob(image, new Blob());
+    if (!Tesseract.createWorker) return (await Tesseract.recognize(blob, "chi_sim+eng")).data.text || "";
+    ocr.worker ||= await Tesseract.createWorker("chi_sim+eng");
+    return (await ocr.worker.recognize(blob)).data.text || "";
+  };
+  let text = await recognize(needAmount ? canvas : cropCanvas(canvas, 0, 0, canvas.width, canvas.height * .48));
+  let dates = needDate ? invoiceDateCandidates(text) : [];
+  let amount = needAmount ? findInvoiceTotalAmount(text) : 0;
+  if (needDate && !dates.length && !needAmount) {
+    text = await recognize(canvas);
+    dates = invoiceDateCandidates(text);
+  }
+  if (needAmount && !amount) {
+    const regions = [[.67,.69,.20,.10], [.60,.68,.30,.12], [.35,.49,.61,.2], [.12,.28,.76,.42]];
+    for (const [x, y, w, h] of regions) {
+      amount = findInvoiceTotalAmount(await recognize(cropCanvas(canvas, canvas.width * x, canvas.height * y, canvas.width * w, canvas.height * h)));
+      if (amount) break;
+    }
+  }
+  return { dates, amount, text };
+}
+
+function applyInvoiceMetadata(item, entry, { category = true } = {}) {
+  if (category && !item.expenseEdited && ["机票费", "闪送费", "快递费", "租车费"].includes(entry.category?.type)) {
+    // Only fill an unclassified row; keep an established classification.
+    if (item.category === "其他费用" && item.type === "其他费用") Object.assign(item, entry.category);
+  }
+  if (item.date || item.dateEdited || !entry.date || invoiceEntries(item).length !== 1) return false;
+  item.date = entry.date;
+  item.dateSource = "invoice";
+  return true;
+}
+
+function setInvoiceDateRepairStatus(message) { $("#invoiceDateRepairStatus").textContent = message; }
+
+async function repairInvoiceDates() {
+  if (invoiceDateRepairRunning || invoiceUploadRunning || restoringDraft || !batchReady) return;
+  if (!window.pdfjsLib) return setInvoiceDateRepairStatus("PDF 解析组件尚未加载，请刷新后重试。");
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
+  const rows = items;
+  const batchId = currentBatchId;
+  const missing = rows.filter((row) => !row.date && !row.dateEdited && invoiceEntries(row).length);
+  const ready = missing.filter((row) => invoiceEntries(row).length === 1 && invoiceEntries(row)[0].file);
+  if (!ready.length) return setInvoiceDateRepairStatus(missing.length ? "没有可补日期的 PDF。请先重连发票文件夹或重传原 PDF；一行多票请手动核对日期。" : "没有需要从发票补日期的明细。已有日期和手动清空的日期不会改动。");
+  const button = $("#repairInvoiceDatesBtn"), ocr = {}, found = [];
+  invoiceDateRepairRunning = button.disabled = true;
+  try {
+    for (const [index, row] of ready.entries()) {
+      if (items !== rows || currentBatchId !== batchId || restoringDraft) return;
+      const file = invoiceEntries(row)[0]?.file;
+      if (!file) continue;
+      setInvoiceDateRepairStatus(`正在补开票日期 ${index + 1}/${ready.length}：${file.name}`);
+      try {
+        const result = await (invoiceReadCache.get(file) || inspectInvoicePdf(file, ocr, true));
+        found.push({ row, file, date: result.date });
+      } catch (error) { console.warn("发票日期读取失败", error); }
+    }
+    if (items !== rows || currentBatchId !== batchId || restoringDraft) return;
+    let count = 0;
+    for (const { row, file, date } of found) {
+      if (invoiceEntries(row)[0]?.file === file && applyInvoiceMetadata(row, { date }, { category: false })) count += 1;
+    }
+    if (count) { renderAll(); markDirtyAndSave(); }
+    setInvoiceDateRepairStatus(`已补齐 ${count} 条开票日期；${missing.length - count} 条仍待核对。已有日期未改动。`);
+  } finally {
+    invoiceDateRepairRunning = button.disabled = false;
+    await disposeInvoiceOcr(ocr);
+  }
 }
 
 function addInvoiceDetail(entry) {
   const item = { id: crypto.randomUUID(), sortOrder: nextSortOrder(), fileName: "", imageUrl: "", screenshotPreviewUrl: "",
     rawText: `由发票 PDF 生成：${entry.file.name}`, date: entry.date, ...entry.category, amount: entry.amount,
     screenshotAmount: "", description: entry.description, invoiceFiles: [], invoiceLink: "", invoice: "有票", source: "invoice-pdf" };
+  if (entry.date) item.dateSource = "invoice";
   addInvoiceToItem(item, entry.file, entry.amount);
   items.push(item);
 }
@@ -2242,7 +2406,24 @@ function normalizeDateParts(year, month, day) {
   if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return "";
   return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
-function guessCategory(text) { for (const rule of categoryRules) if (rule.words.some((word) => text.includes(word.toLowerCase()))) return { category: rule.category, type: rule.type }; return { category: "其他费用", type: "其他费用" }; }
+const airTicketLabel = /机票|航空客票|旅客运输电子客票|航空旅客运输|客票销售|航空运输(?:服务|代理)?|航班号|航程[:：]|air\s*ticket/i;
+function guessCategory(text) {
+  const compact = String(text || "").replace(/([\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, "$1").toLowerCase();
+  const delivery = categoryRules.slice(0, 3).find((rule) => rule.words.some((word) => compact.includes(word)));
+  if (delivery) return { category: delivery.category, type: delivery.type };
+  if (airTicketLabel.test(compact)) return { category: "差旅费", type: "机票费" };
+  for (const rule of categoryRules.slice(3)) if (rule.words.some((word) => compact.includes(word))) return { category: rule.category, type: rule.type };
+  return { category: "其他费用", type: "其他费用" };
+}
+function invoiceCategory(fields, body) {
+  const compact = String(body || "").normalize("NFKC").replace(/\s/g, "");
+  const service = guessCategory(fields.slice(0, 2).filter(Boolean).join(" "));
+  if (["闪送费", "快递费", "租车费"].includes(service.type)) return service;
+  if (airTicketLabel.test(compact) || (/航空公司|航空有限(?:责任)?公司|航空股份有限公司/.test(compact) && /航班|客票|行程单|民航发展基金|机场建设费|燃油附加费/.test(compact))) return { category: "差旅费", type: "机票费" };
+  if (service.category !== "其他费用") return service;
+  const logistics = compact.match(/闪送服务|快递服务|快件服务|寄递服务|寄件服务|租车服务|汽车租赁|车辆租赁/);
+  return guessCategory(logistics?.[0] || fields.slice(2).filter(Boolean).join(" "));
+}
 function getUsefulTextLines(rawText) { return String(rawText || "").split(/\n+/).map((line) => line.trim().replace(/\s+/g, " ").replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, "$1")).filter(Boolean); }
 function guessProductName(lines) {
   const stopWords = "商户全称|商户名称|收款机构|收单机构|清算机构|支付方式|交易单号|商户单号|订单号|当前状态|支付时间|退款记录|账单服务|商家小程序|发起群收款|在此商户的交易";
@@ -2300,62 +2481,7 @@ function cropCanvas(sourceCanvas, left, top, width, height) { const canvas = doc
 function enhanceCanvas(canvas) { const ctx = canvas.getContext("2d"); const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height); const data = imageData.data; for (let i = 0; i < data.length; i += 4) { const gray = data[i] * .299 + data[i + 1] * .587 + data[i + 2] * .114; const c = Math.max(0, Math.min(255, (gray - 128) * 1.55 + 128)); data[i] = c; data[i + 1] = c; data[i + 2] = c; } ctx.putImageData(imageData, 0, 0); }
 function canvasToBlob(canvas, fallback) { return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob || fallback), "image/png")); }
 
-async function getInvoiceAmounts(file) {
-  let pdfText = "";
-  try { pdfText = await readPdfText(file); } catch (error) { console.error(error); }
-  const textAmounts = guessInvoiceAmounts(pdfText);
-  if (textAmounts.length) return textAmounts;
-  const regionAmount = await readInvoiceTotalRegion(file);
-  return regionAmount ? [regionAmount.toFixed(2)] : [];
-}
-
-async function readPdfText(file) {
-  const task = window.pdfjsLib.getDocument({ data: await file.arrayBuffer() });
-  try {
-    const pdf = await task.promise;
-    const pages = [];
-    for (let i = 1; i <= pdf.numPages; i += 1) {
-      const page = await pdf.getPage(i);
-      const text = await page.getTextContent();
-      pages.push(text.items.map((item) => item.str).join(" "));
-    }
-    return pages.join("\n");
-  } finally { await task.destroy(); }
-}
-
-async function readInvoiceTotalRegion(file) {
-  if (!window.Tesseract) return 0;
-  const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-  const page = await pdf.getPage(1);
-  const viewport = page.getViewport({ scale: 2.5 });
-  const canvas = document.createElement("canvas");
-  canvas.width = viewport.width;
-  canvas.height = viewport.height;
-  await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
-
-  const crops = [
-    cropCanvas(canvas, canvas.width * .67, canvas.height * .69, canvas.width * .20, canvas.height * .10),
-    cropCanvas(canvas, canvas.width * .60, canvas.height * .68, canvas.width * .30, canvas.height * .12),
-    cropCanvas(canvas, canvas.width * .35, canvas.height * .50, canvas.width * .60, canvas.height * .18),
-    cropCanvas(canvas, canvas.width * .12, canvas.height * .28, canvas.width * .76, canvas.height * .42),
-  ];
-  for (const crop of crops) {
-    enhanceCanvas(crop);
-    const blob = await canvasToBlob(crop, new Blob());
-    const result = await Tesseract.recognize(blob, "chi_sim+eng");
-    const text = result.data.text || "";
-    const amount = findInvoiceTotalAmount(text);
-    if (amount) return amount;
-  }
-  return 0;
-}
-
 function validInvoiceAmount(amount) { return amount > 0 && amount <= 100000; }
-function guessInvoiceAmounts(text) {
-  const total = findInvoiceTotalAmount(text);
-  return total ? [total.toFixed(2)] : [];
-}
-
 function findInvoiceTotalAmount(text) {
   const t = normalizeInvoiceAmountText(text);
   // Accept a numeric amount only immediately after an explicit total label.
@@ -2395,10 +2521,9 @@ function normalizeInvoiceAmountText(text) {
     .replace(/付\s*款\s*合\s*计/g, "付款合计")
     .replace(/发\s*票\s*金\s*额/g, "发票金额")
     .replace(/小\s*写/g, "小写")
+    .replace(/[（(]\s*小写\s*[）)]/g, "（小写）")
     .replace(/(\d)\s*([.,])\s*(\d{2})(?!\d)/g, "$1.$3");
 }
-function matchInvoiceToItem(file, amounts) { const reuploadTarget = findInvoiceReuploadTarget(file); if (reuploadTarget) { replaceInvoiceEntry(reuploadTarget, file, amounts[0] || ""); return "reupload"; } const target = findInvoiceTarget(amounts); if (!target) return "failed"; addInvoiceToItem(target, file, amounts.find((amount) => sameAmount(target.amount, amount)) || amounts[0] || ""); return "matched"; }
-function findInvoiceTarget(amounts) { const amountList = Array.isArray(amounts) ? amounts : [amounts]; return items.find((item) => !invoiceEntries(item).length && amountList.some((amount) => sameAmount(item.amount, amount))); }
 function sameAmount(left, right) { return Math.abs(Number(left || 0) - Number(right || 0)) < .01; }
 function invoiceEntries(item) { if (Array.isArray(item.invoiceFiles) && item.invoiceFiles.length) return item.invoiceFiles; return item.invoiceFileName ? [{ file: item.invoiceFile || null, name: item.invoiceFileName, url: item.invoiceFileUrl || "", amount: item.invoiceAmount || "" }] : []; }
 function syncInvoiceLegacyFields(item) { const first = invoiceEntries(item)[0]; item.invoiceFile = first?.file || null; item.invoiceFileName = invoiceEntries(item).map((entry) => entry.name).filter(Boolean).join("、"); item.invoiceFileUrl = first?.url || ""; item.invoiceAmount = invoiceEntries(item).map((entry) => entry.amount).filter(Boolean).join("、"); }
@@ -2412,12 +2537,12 @@ function renderAll() { ensureSortOrder(); renderTable(); renderSummary(); render
 function markDirtyAndSave() { if (restoringDraft || !batchReady) return; dirty = true; batchVerifiedInfo = null; saveDraft(false); }
 function hasDraftableData() { return items.length || $("#projectInput").value.trim() || $("#personInput").value.trim(); }
 function draftPayload() { return { version: 2, savedAt: new Date().toISOString(), batchId: currentBatchId || "", batchLabel: currentBatchLabel || "", project: $("#projectInput").value, person: $("#personInput").value, manualSortActive, items: items.map(serializeItemForDraft) }; }
-function serializeItemForDraft(item) { return { id: item.id, sortOrder: item.sortOrder || 0, fileName: item.fileName, imageUrl: isDataUrl(item.imageUrl) ? item.imageUrl : "", screenshotPreviewUrl: isDataUrl(item.screenshotPreviewUrl) ? item.screenshotPreviewUrl : "", rawText: item.rawText, date: item.date, category: item.category, type: item.type, amount: item.amount, screenshotAmount: item.screenshotAmount, description: item.description, invoiceFileName: item.invoiceFileName, invoiceFileNames: invoiceEntries(item).map((entry) => entry.name).filter(Boolean), invoiceAmount: item.invoiceAmount, invoiceAmounts: invoiceEntries(item).map((entry) => entry.amount).filter(Boolean), invoiceLink: item.invoiceLink, invoice: item.invoice, source: item.source || "", paidAmount: item.paidAmount || "", refundAmount: item.refundAmount || "" }; }
+function serializeItemForDraft(item) { return { id: item.id, sortOrder: item.sortOrder || 0, fileName: item.fileName, imageUrl: isDataUrl(item.imageUrl) ? item.imageUrl : "", screenshotPreviewUrl: isDataUrl(item.screenshotPreviewUrl) ? item.screenshotPreviewUrl : "", rawText: item.rawText, date: item.date, dateSource: item.dateSource || "", dateEdited: !!item.dateEdited, expenseEdited: !!item.expenseEdited, category: item.category, type: item.type, amount: item.amount, screenshotAmount: item.screenshotAmount, description: item.description, invoiceFileName: item.invoiceFileName, invoiceFileNames: invoiceEntries(item).map((entry) => entry.name).filter(Boolean), invoiceAmount: item.invoiceAmount, invoiceAmounts: invoiceEntries(item).map((entry) => entry.amount).filter(Boolean), invoiceLink: item.invoiceLink, invoice: item.invoice, source: item.source || "", paidAmount: item.paidAmount || "", refundAmount: item.refundAmount || "" }; }
 async function persistDraftWithoutSync() { if (restoringDraft || !batchReady) return; dirty = true; batchVerifiedInfo = null; try { if (!hasDraftableData()) await removeDraftPayload(); else await saveDraftPayload(draftPayload()); } catch (error) { console.error(error); } }
 async function saveDraft(showStatus) { if (!batchReady) { if (showStatus) setStatus("当前批次未成功定位，不能写入草稿。"); return; } try { syncTableControlsToItems(); if (!hasDraftableData()) await removeDraftPayload(); else await saveDraftPayload(draftPayload()); if (showStatus) setStatus("已保存当前状态到本机浏览器 IndexedDB。刷新后会自动恢复。"); } catch (error) { console.error(error); if (showStatus) setStatus("保存失败：浏览器 IndexedDB 不可用或存储空间不足。可先导出文件备份。禁用无痕模式后通常可恢复。"); } }
 async function restoreDraft(showStatus) { let draft = null; try { draft = await loadDraftPayload(); } catch (error) { console.error(error); if (showStatus) setStatus("草稿读取失败，可能浏览器禁用了本地数据库。"); renderAll(); return; } if (!draft) { if (showStatus) setStatus("没有可恢复的草稿。"); else if (batchLinkExplicit) return showBatchMissing("当前链接对应的批次尚未保存内容"); renderAll(); renderBatchToolbar(); return; } await applyDraftToPage(draft, showStatus, false); }
 async function applyDraftToPage(draft, showStatus, fromDirectLink) { try { restoringDraft = true; items.forEach(revokeInvoiceUrl); $("#projectInput").value = draft.project || ""; $("#personInput").value = draft.person || ""; manualSortActive = !!draft.manualSortActive; currentBatchLabel = draft.batchLabel || currentBatchLabel || ""; items = (draft.items || []).map(restoreDraftItem); dirty = false; batchReady = true; renderAll(); if (showStatus) setStatus(`已恢复本机草稿${draft.savedAt ? `（保存于 ${formatDraftTime(draft.savedAt)}）` : ""}。PDF 原文件需重新上传后才能合并导出。`); else setStatus(batchLinkExplicit ? `已按批次定位并回读验证本机草稿${draft.savedAt ? `（保存于 ${formatDraftTime(draft.savedAt)}）` : ""}。PDF 原文件需重传或重连文件夹后才能预览。` : `已自动恢复上次草稿${draft.savedAt ? `（${formatDraftTime(draft.savedAt)}）` : ""}。PDF 原文件需重新上传后才能合并导出。`); const check = await verifySavedPayload(draft, currentBatchId); batchVerifiedInfo = check.ok ? check : null; if (fromDirectLink) renderBatchToolbar(check.ok ? "已按批次定位并回读验证" : "已加载但回读校验异常"); else renderBatchToolbar(); setTimeout(tryReconnectInvoiceFolderOnRestore, 300); } catch (error) { console.error(error); if (showStatus) setStatus("草稿恢复失败，可能已损坏。可清空草稿后重新上传。"); } finally { restoringDraft = false; } }
-function restoreDraftItem(item) { const names = Array.isArray(item.invoiceFileNames) && item.invoiceFileNames.length ? item.invoiceFileNames : (item.invoiceFileName ? String(item.invoiceFileName).split("、") : []); const amounts = Array.isArray(item.invoiceAmounts) && item.invoiceAmounts.length ? item.invoiceAmounts : (item.invoiceAmount ? String(item.invoiceAmount).split("、") : []); return { id: item.id || crypto.randomUUID(), sortOrder: Number(item.sortOrder || 0), fileName: item.fileName || "已恢复截图", imageUrl: item.imageUrl || "", screenshotPreviewUrl: item.screenshotPreviewUrl || item.imageUrl || "", rawText: item.rawText || "由本机草稿恢复。", date: item.date || "", category: categories.includes(item.category) ? item.category : "其他费用", type: item.type || "其他费用", amount: item.amount || "", screenshotAmount: item.screenshotAmount || "", description: item.description || "", invoiceFile: null, invoiceFiles: names.map((name, index) => ({ file: null, name, url: "", amount: amounts[index] || "" })), invoiceFileName: names.join("、"), invoiceFileUrl: "", invoiceLink: item.invoiceLink || "", invoiceAmount: amounts.join("、"), invoice: item.invoice || "待补", source: item.source || "", paidAmount: item.paidAmount || "", refundAmount: item.refundAmount || "" }; }
+function restoreDraftItem(item) { const names = Array.isArray(item.invoiceFileNames) && item.invoiceFileNames.length ? item.invoiceFileNames : (item.invoiceFileName ? String(item.invoiceFileName).split("、") : []); const amounts = Array.isArray(item.invoiceAmounts) && item.invoiceAmounts.length ? item.invoiceAmounts : (item.invoiceAmount ? String(item.invoiceAmount).split("、") : []); return { id: item.id || crypto.randomUUID(), sortOrder: Number(item.sortOrder || 0), fileName: item.fileName || "已恢复截图", imageUrl: item.imageUrl || "", screenshotPreviewUrl: item.screenshotPreviewUrl || item.imageUrl || "", rawText: item.rawText || "由本机草稿恢复。", date: item.date || "", dateSource: item.dateSource || "", dateEdited: !!item.dateEdited, expenseEdited: !!item.expenseEdited, category: categories.includes(item.category) ? item.category : "其他费用", type: item.type || "其他费用", amount: item.amount || "", screenshotAmount: item.screenshotAmount || "", description: item.description || "", invoiceFile: null, invoiceFiles: names.map((name, index) => ({ file: null, name, url: "", amount: amounts[index] || "" })), invoiceFileName: names.join("、"), invoiceFileUrl: "", invoiceLink: item.invoiceLink || "", invoiceAmount: amounts.join("、"), invoice: item.invoice || "待补", source: item.source || "", paidAmount: item.paidAmount || "", refundAmount: item.refundAmount || "" }; }
 function syncTableControlsToItems() { tableBody.querySelectorAll("[data-id][data-field]").forEach((control) => { const item = items.find((entry) => entry.id === control.dataset.id); if (item) item[control.dataset.field] = control.value; }); }
 async function clearDraft() { if (!batchReady) return setStatus("当前批次未成功定位，不能操作草稿。"); const draft = await loadDraftPayload().catch(() => null); if (!draft) return setStatus("当前批次没有已保存的草稿。"); if (!confirm(currentBatchId ? "确认清空当前独立批次的草稿吗？主草稿和其他批次不受影响。" : "确认清空本机保存的主草稿吗？当前页面数据不会被删除。")) return; await removeDraftPayload(); dirty = false; batchVerifiedInfo = null; setStatus(currentBatchId ? "已清空当前独立批次的草稿。其他批次不受影响。" : "已清空本机主草稿。当前页面数据仍保留。"); renderBatchToolbar(); }
 function openDraftDb() { if (!window.indexedDB) return Promise.reject(new Error("IndexedDB unavailable")); if (draftDbPromise) return draftDbPromise; draftDbPromise = new Promise((resolve, reject) => { const request = indexedDB.open(draftDbName, 1); request.onupgradeneeded = () => request.result.createObjectStore(draftStoreName); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error || new Error("IndexedDB open failed")); }); return draftDbPromise; }
@@ -2429,8 +2554,6 @@ async function getDraftFromKey(key, allowLocalFallback) { let draft = null; try 
 async function saveDraftPayload(payload) { const key = activeDraftKey(); if (currentBatchId) { payload.batchId = currentBatchId; payload.batchLabel = currentBatchLabel || ""; } await putDraftToKey(key, payload); if (!currentBatchId) { try { localStorage.removeItem(draftKey); } catch {} } else { registerBatchInRegistry(currentBatchId, payload); } }
 async function loadDraftPayload() { const key = activeDraftKey(); let draft = null; try { draft = await getDraftFromKey(key, !currentBatchId); } catch (error) { console.warn("草稿读取失败。", error); } if (!draft) return null; if (currentBatchId && draft.batchId && draft.batchId !== currentBatchId) return null; return draft; }
 async function removeDraftPayload() { const key = activeDraftKey(); try { await deleteDraftKey(key); } catch (error) { console.warn("IndexedDB 草稿删除失败。", error); } if (currentBatchId) { const list = loadBatchRegistry().filter((entry) => entry.id !== currentBatchId); saveBatchRegistry(list); } }
-async function loadDraftPayload() { let draft = null; try { draft = await draftStore("readonly", (store) => store.get(draftKey)); } catch (error) { console.warn("IndexedDB 草稿读取失败，尝试旧 localStorage。", error); } if (draft) return draft; let raw = ""; try { raw = localStorage.getItem(draftKey) || ""; } catch {} if (!raw) return null; draft = JSON.parse(raw); try { await saveDraftPayload(draft); localStorage.removeItem(draftKey); } catch (error) { console.warn("旧草稿迁移到 IndexedDB 失败。", error); } return draft; }
-async function removeDraftPayload() { try { await draftStore("readwrite", (store) => store.delete(draftKey)); } catch (error) { console.warn("IndexedDB 草稿删除失败。", error); } try { localStorage.removeItem(draftKey); } catch {} }
 async function saveDraftMeta(key, value) { await draftStore("readwrite", (store) => store.put(value, key)); }
 async function loadDraftMeta(key) { try { return await draftStore("readonly", (store) => store.get(key)); } catch { return null; } }
 async function removeDraftMeta(key) { try { await draftStore("readwrite", (store) => store.delete(key)); } catch {} }
@@ -2475,7 +2598,7 @@ async function initBatchStateAndRestore() {
   if (draft) await applyDraftToPage(draft, false, false); else { renderAll(); renderBatchToolbar(); }
 }
 async function switchBatch(targetId) { try { if (batchReady) await saveDraft(false); } catch {} location.href = buildBatchUrl(targetId === "main" ? "main" : targetId); }
-async function createNewBatch() { if (batchReady) { try { await saveDraft(false); } catch {} } const newId = newBatchId(); const now = new Date(); const label = `批次 ${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`; items.forEach(revokeInvoiceUrl); items = []; $("#projectInput").value = ""; $("#personInput").value = ""; manualSortActive = false; detailSearchKeyword = ""; if (detailSearchInput) detailSearchInput.value = ""; dirty = false; currentBatchId = newId; currentBatchLabel = label; batchReady = true; batchLinkExplicit = false; batchVerifiedInfo = null; document.body.classList.remove("batch-blocked"); const modal = $("#batchMissingDialog"); if (modal) modal.hidden = true; history.replaceState(null, "", buildBatchUrl(newId)); renderAll(); renderBatchToolbar(); setStatus("已新建独立批次（尚未写入主草稿或其他批次的所有内容）。添加第一条明细后会自动保存在这个新批次。"); }
+async function createNewBatch() { if (batchReady) { try { await saveDraft(false); } catch {} } const newId = newBatchId(); const now = new Date(); const label = `批次 ${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`; items.forEach(revokeInvoiceUrl); items = []; $("#projectInput").value = ""; $("#personInput").value = ""; manualSortActive = false; detailSearchKeyword = ""; detailReviewFilter = $("#detailReviewFilter").value = "all"; $("#invoiceDateRepairStatus").textContent = ""; if (detailSearchInput) detailSearchInput.value = ""; dirty = false; currentBatchId = newId; currentBatchLabel = label; batchReady = true; batchLinkExplicit = false; batchVerifiedInfo = null; document.body.classList.remove("batch-blocked"); const modal = $("#batchMissingDialog"); if (modal) modal.hidden = true; history.replaceState(null, "", buildBatchUrl(newId)); renderAll(); renderBatchToolbar(); setStatus("已新建独立批次（尚未写入主草稿或其他批次的所有内容）。添加第一条明细后会自动保存在这个新批次。"); }
 async function copyBatchLink() { if (!batchReady) return setStatus("当前批次未成功定位，无法生成链接。"); syncTableControlsToItems(); if (!hasDraftableData()) return setStatus("当前批次没有明细，无法生成可定位的直达链接。请先添加或导入明细。"); const payload = draftPayload(); try { await saveDraftPayload(payload); } catch (error) { console.error(error); return setStatus("保存失败，无法生成直达链接：" + (error?.message || "IndexedDB 不可用")); } const check = await verifySavedPayload(payload, currentBatchId); if (!check.ok) return setStatus(`回读验证失败（${check.reason}），未生成直达链接。`); batchVerifiedInfo = check; const link = buildBatchUrl(currentBatchId || "main"); window.__reimbLastBatchLink = link; renderBatchToolbar(); const proof = $("#batchProof"); if (proof) { const line = document.createElement("div"); line.className = "batch-link-line"; line.innerHTML = `直达链接（仅同一浏览器有效）：<code id="batchLinkText">${escapeHtml(link)}</code>`; proof.appendChild(line); } try { await navigator.clipboard.writeText(link); setStatus(`已回读验证并复制本批次直达链接（仅同一浏览器可打开，链接内不含票据信息）：${link}`); } catch { setStatus(`已回读验证本批次（仅同一浏览器可打开）。请手动复制链接：${link}`); } }
 function focusOriginalTab() { let requested = false; if (originTabId && originTabId !== myTabId && tabChannel) { try { tabChannel.postMessage({ type: "focus-tab", target: originTabId, from: myTabId }); requested = true; } catch {} } if (window.opener && !window.opener.closed) { try { window.opener.focus(); requested = true; } catch {} } if (!requested) { try { window.focus(); } catch {} } return requested; }
 
@@ -2607,7 +2730,7 @@ async function commitBatchImport() {
     if (!check.ok) throw new Error("回读校验失败：" + check.reason);
     if (currentBatchId && currentBatchId !== newId) { try { if (hasDraftableData()) await saveDraftPayload(draftPayload()); } catch {} }
     items.forEach(revokeInvoiceUrl);
-    currentBatchId = newId; currentBatchLabel = newLabel; batchReady = true; batchLinkExplicit = true; batchVerifiedInfo = check; manualSortActive = false; detailSearchKeyword = ""; if (detailSearchInput) detailSearchInput.value = "";
+    currentBatchId = newId; currentBatchLabel = newLabel; batchReady = true; batchLinkExplicit = true; batchVerifiedInfo = check; manualSortActive = false; detailSearchKeyword = ""; detailReviewFilter = $("#detailReviewFilter").value = "all"; $("#invoiceDateRepairStatus").textContent = ""; if (detailSearchInput) detailSearchInput.value = "";
     items = built; $("#projectInput").value = payload.project; $("#personInput").value = payload.person; dirty = false;
     history.replaceState(null, "", buildBatchUrl(newId));
     document.body.classList.remove("batch-blocked"); const missingModal = $("#batchMissingDialog"); if (missingModal) missingModal.hidden = true;
@@ -2649,25 +2772,28 @@ async function runGenericDirectImport(fileList) {
       renderAll();
     }
     let matched = 0, unmatched = 0;
+    const invoiceOcr = {};
     if (pdfs.length) window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
     for (let index = 0; index < pdfs.length; index += 1) {
       const file = pdfs[index];
       setStatus(`正在读取电子发票 ${index + 1}/${pdfs.length}：${file.name}`);
       try {
-        const amounts = await getInvoiceAmounts(file);
-        const result = matchInvoiceToItem(file, amounts);
-        if (result === "matched" || result === "reupload") matched += 1;
-        else {
+        const entry = { file, ...await readBatchInvoice(file, invoiceOcr) };
+        const paymentRows = entry.amount ? items.filter((item) => item.imageUrl && sameAmount(item.amount, entry.amount)) : [];
+        const target = paymentRows.length === 1 && !invoiceEntries(paymentRows[0]).length ? paymentRows[0] : null;
+        if (target) {
+          addInvoiceToItem(target, file, entry.amount);
+          applyInvoiceMetadata(target, entry);
+          matched += 1;
+        } else {
           unmatched += 1;
-          const amount = amounts[0] || "";
-          const cat = guessCategory(normalizeText(file.name));
-          items.push({ id: crypto.randomUUID(), sortOrder: nextSortOrder(), fileName: "", imageUrl: "", screenshotPreviewUrl: "", rawText: `电子发票未匹配到付款截图：${file.name}`, date: "", category: cat.category, type: cat.type, amount: amount ? Number(amount).toFixed(2) : "", screenshotAmount: "", description: `未匹配发票 ${file.name}`, invoiceFile: null, invoiceFileName: "", invoiceFileUrl: "", invoiceLink: "", invoiceAmount: "", invoice: "待补" });
-          addInvoiceToItem(items[items.length - 1], file, amount);
-          failures.push(`${file.name}：没有同金额付款截图，已单独挂上发票预览`);
+          addInvoiceDetail(entry);
+          failures.push(`${file.name}：未找到唯一可匹配的付款截图，已单独生成待核对明细`);
         }
       } catch (error) { console.error(error); unmatched += 1; failures.push(`${file.name}：电子发票读取失败`); }
     }
-    markDirtyAndSave(); renderAll();
+    await disposeInvoiceOcr(invoiceOcr);
+    renderAll(); markDirtyAndSave();
     const shotOk = images.filter((file) => items.some((item) => item.fileName === file.name && item.imageUrl)).length;
     const pdfOk = pdfs.filter((file) => items.some((item) => invoiceEntries(item).some((entry) => entry.name === file.name && entry.url))).length;
     window.__reimbLastGeneric = { ok: shotOk === images.length && pdfOk === pdfs.length, startedAt, finishedAt: Date.now(), images: images.length, pdfs: pdfs.length, shotPreview: shotOk, pdfPreview: pdfOk, matched, unmatched, failures: failures.slice(0, 30), batchId: currentBatchId, count: items.length, total: Number(sumAmount(items).toFixed(2)) };
@@ -2681,9 +2807,21 @@ async function runGenericDirectImport(fileList) {
 }
 
 window.__reimbGetState = () => ({ appVersion: APP_VERSION, batchId: currentBatchId || "main", batchLabel: currentBatchLabel, batchReady, link: buildBatchUrl(currentBatchId || "main"), count: items.length, total: Number(sumAmount(items).toFixed(2)), verified: !!batchVerifiedInfo?.ok, items: items.map((item) => ({ id: item.id, date: item.date, amount: item.amount, description: item.description, fileName: item.fileName, invoiceNames: invoiceEntries(item).map((e) => e.name), invoiceUrls: invoiceEntries(item).map((e) => !!e.url), screenshot: !!item.imageUrl })) });
-function renderTable() { tableBody.innerHTML = ""; if (!items.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">还没有明细。上传付款截图或发票 PDF，即可生成待确认明细。</td></tr>`; return; } refreshWechatLongshotPreviews(); const ordered = filteredDetailItems(); if (!ordered.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">没有找到匹配“${escapeHtml(detailSearchKeyword)}”的明细。清空搜索框可恢复全部。</td></tr>`; return; } for (const item of ordered) { const row = document.createElement("tr"); row.dataset.rowId = item.id; const invoiceStatus = hasInvoice(item); row.innerHTML = `<td><input type="date" value="${escapeHtml(item.date)}" data-id="${item.id}" data-field="date"></td><td>${categorySelect(item)}</td><td><input value="${escapeHtml(item.type)}" data-id="${item.id}" data-field="type"></td><td><input class="${item.amount ? "" : "needs-check"}" type="number" step="0.01" value="${escapeHtml(item.amount)}" placeholder="待填写" data-id="${item.id}" data-field="amount"></td><td><textarea data-id="${item.id}" data-field="description">${escapeHtml(item.description)}</textarea></td><td class="${invoiceStatus === "有票" ? "invoice-yes" : "invoice-no"}">${invoiceStatus}</td><td>${invoiceCell(item)}</td><td>${screenshotCell(item)}</td><td><div class="row-actions"><button class="delete" data-delete="${item.id}">删除本条</button><button class="drag-handle" type="button" data-drag-handle="${item.id}" aria-label="拖动调整顺序">拖动</button></div></td>`; tableBody.appendChild(row); } bindTableEvents(); }
+function renderTable() { refreshDetailReview(); tableBody.innerHTML = ""; if (!items.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">还没有明细。上传付款截图或发票 PDF，即可生成待确认明细。</td></tr>`; return; } refreshWechatLongshotPreviews(); const ordered = filteredDetailItems(); if (!ordered.length) { tableBody.innerHTML = `<tr><td colspan="9" class="empty">当前筛选没有匹配明细。请调整筛选条件。</td></tr>`; return; } for (const item of ordered) { const row = document.createElement("tr"); row.dataset.rowId = item.id; const invoiceStatus = hasInvoice(item); row.innerHTML = `<td><input aria-label="费用日期" class="${item.date ? "" : "needs-check"}" type="date" value="${escapeHtml(item.date)}" data-id="${item.id}" data-field="date"${item.dateSource === "invoice" ? ' title="来自发票开票日期"' : ""}>${item.date ? "" : '<small class="date-review-note">日期待核对</small>'}</td><td>${categorySelect(item)}</td><td><input value="${escapeHtml(item.type)}" data-id="${item.id}" data-field="type"></td><td><input class="${item.amount ? "" : "needs-check"}" type="number" step="0.01" value="${escapeHtml(item.amount)}" placeholder="待填写" data-id="${item.id}" data-field="amount"></td><td><textarea data-id="${item.id}" data-field="description">${escapeHtml(item.description)}</textarea></td><td class="${invoiceStatus === "有票" ? "invoice-yes" : "invoice-no"}">${invoiceStatus}</td><td>${invoiceCell(item)}</td><td>${screenshotCell(item)}</td><td><div class="row-actions"><button class="delete" data-delete="${item.id}">删除本条</button><button class="drag-handle" type="button" data-drag-handle="${item.id}" aria-label="拖动调整顺序">拖动</button></div></td>`; tableBody.appendChild(row); } bindTableEvents(); }
 function filterDetailRows() { syncTableControlsToItems(); detailSearchKeyword = normalizeText(detailSearchInput?.value || "").trim().toLowerCase(); renderTable(); if (detailSearchKeyword) setStatus(`已筛选出 ${filteredDetailItems().length} 条匹配明细。清空搜索框可恢复全部。`); }
-function filteredDetailItems() { const ordered = sortedItems(); return detailSearchKeyword ? ordered.filter((entry) => detailSearchText(entry, detailSearchKeyword).includes(detailSearchKeyword)) : ordered; }
+function rowNeedsReview(item, mode = detailReviewFilter) {
+  if (mode === "date") return !item.date;
+  if (mode === "amount") return item.amount === "" || item.amount == null;
+  if (mode === "invoice") return hasInvoice(item) !== "有票";
+  return true;
+}
+function refreshDetailReview() {
+  const notes = $("#detailReviewSummary");
+  const counts = ["date", "amount", "invoice"].map((mode) => items.filter((item) => rowNeedsReview(item, mode)).length);
+  const summary = [`共 ${items.length} 条`, `缺日期 ${counts[0]} 条`, `缺金额 ${counts[1]} 条`, `无发票 ${counts[2]} 条`].join(" · ");
+  if (notes.textContent !== summary) notes.textContent = summary;
+}
+function filteredDetailItems() { return sortedItems().filter((entry) => rowNeedsReview(entry) && (!detailSearchKeyword || detailSearchText(entry, detailSearchKeyword).includes(detailSearchKeyword))); }
 function searchDetailRow() { detailSearchKeyword = normalizeText(detailSearchInput?.value || "").trim().toLowerCase(); if (!detailSearchKeyword) { renderTable(); detailSearchInput?.focus(); return setStatus("请输入要搜索的明细文字、金额或日期。"); } syncTableControlsToItems(); renderTable(); const item = filteredDetailItems()[0]; if (!item) return setStatus(`没有找到包含“${detailSearchKeyword}”的明细。`); const row = tableBody.querySelector(`tr[data-row-id="${CSS.escape(item.id)}"]`); if (!row) return; tableBody.querySelectorAll("tr.search-hit").forEach((entry) => entry.classList.remove("search-hit")); row.classList.add("search-hit"); row.scrollIntoView({ behavior: "smooth", block: "center" }); setTimeout(() => { const control = row.querySelector('[data-field="description"]') || row.querySelector("input,select,textarea"); if (control) { control.focus(); if (control.select) control.select(); } }, 350); setStatus(`已定位到匹配明细：${item.description || item.amount || item.date || item.fileName || detailSearchKeyword}`); }
 function detailSearchText(item, keyword = "") { const visibleText = normalizeText([item.date, item.category, item.type, item.amount, item.description, item.fileName, item.invoiceFileName, item.invoiceAmount].join(" ")).toLowerCase(); const raw = normalizeText(item.rawText || "").toLowerCase(); return keyword.length >= 4 ? `${visibleText} ${raw}` : visibleText; }
 function bindTableEvents() { tableBody.querySelectorAll("input,select,textarea").forEach((control) => { const handler = (event) => { updateItem(event.target.dataset.id, event.target.dataset.field, event.target.value); if (event.target.dataset.field === "amount") event.target.classList.toggle("needs-check", !event.target.value); }; control.addEventListener("input", handler); control.addEventListener("change", handler); }); tableBody.querySelectorAll("[data-delete]").forEach((button) => button.addEventListener("click", () => { const item = items.find((entry) => entry.id === button.dataset.delete); if (item) revokeInvoiceUrl(item); items = items.filter((entry) => entry.id !== button.dataset.delete); markDirtyAndSave(); renderAll(); })); tableBody.querySelectorAll("[data-preview]").forEach((button) => button.addEventListener("click", () => openImageViewer(button.dataset.preview))); tableBody.querySelectorAll("[data-remove-screenshot]").forEach((button) => button.addEventListener("click", () => removeScreenshot(button.dataset.removeScreenshot))); tableBody.querySelectorAll("[data-screenshot-add]").forEach((input) => input.addEventListener("change", (event) => addScreenshotToItem(input.dataset.screenshotAdd, event.target.files[0]))); tableBody.querySelectorAll("[data-invoice-preview]").forEach((button) => button.addEventListener("click", () => openInvoicePreview(button.dataset.invoicePreview, button.dataset.invoicePreviewIndex))); tableBody.querySelectorAll("[data-invoice-file]").forEach((input) => input.addEventListener("change", (event) => updateInvoiceFile(input.dataset.invoiceFile, event.target.files[0]))); tableBody.querySelectorAll("[data-remove-invoice]").forEach((button) => button.addEventListener("click", () => removeInvoiceFile(button.dataset.removeInvoice))); bindDragEvents(tableBody, "[data-drag-handle]", "data-drag-handle", "tr[data-row-id]"); }
@@ -2691,7 +2829,25 @@ function categorySelect(item) { return `<select data-id="${item.id}" data-field=
 function screenshotCell(item) { return item.imageUrl ? `<div class="screenshot-cell"><button class="thumb-button" type="button" data-preview="${item.id}"><img class="thumb" src="${item.screenshotPreviewUrl || item.imageUrl}" alt="${escapeHtml(item.fileName)}"></button><button class="screenshot-remove" type="button" data-remove-screenshot="${item.id}" title="删除付款截图" aria-label="删除付款截图">×</button></div>` : `<label class="thumb-empty">${item.source === "微信Excel" ? "待补完整截图" : "点击上传"}<input type="file" accept="image/*" data-screenshot-add="${item.id}" hidden></label>`; }
 function invoiceFileButtons(item, entries) { return `<div class="invoice-files">${entries.map((entry, index) => { const name = escapeHtml(entry.name || `发票${index + 1}`); return entry.url || entry.file ? `<button class="invoice-file" type="button" data-invoice-preview="${item.id}" data-invoice-preview-index="${index}" title="预览 ${name}"><span class="invoice-preview-label">预览</span><span class="invoice-preview-name">${name}</span></button>` : `<span class="invoice-file invoice-file-note" title="${name}">${name}</span>`; }).join("")}</div>`; }
 function invoiceCell(item) { const entries = invoiceEntries(item); const hasUploaded = entries.some((entry) => entry.url); const restoredOnly = entries.length && !hasUploaded; const amounts = entries.map((entry) => entry.amount).filter(Boolean).join("、"); const files = invoiceFileButtons(item, entries); return `<div class="invoice-cell ${hasUploaded ? "has-invoice" : restoredOnly ? "invoice-needs-reupload" : "no-invoice"}">${hasUploaded ? `<label class="invoice-upload" title="继续上传第2张/更多发票">+<input type="file" accept="application/pdf,.pdf" data-invoice-file="${item.id}"></label><button class="invoice-remove" type="button" data-remove-invoice="${item.id}">删发票</button>${files}${amounts ? `<span class="invoice-amount">发票金额：${escapeHtml(amounts)}</span>` : ""}` : restoredOnly ? `<label class="invoice-upload">重传<input type="file" accept="application/pdf,.pdf" data-invoice-file="${item.id}"></label><button class="invoice-remove" type="button" data-remove-invoice="${item.id}">删记录</button>${files}<span class="invoice-amount">需重传 PDF 才能预览</span>` : `<label class="invoice-upload">PDF<input type="file" accept="application/pdf,.pdf" data-invoice-file="${item.id}"></label><span class="invoice-empty">未上传 PDF</span>`}</div>`; }
-async function updateInvoiceFile(id, file) { if (!file) return; const item = items.find((entry) => entry.id === id); if (!item) return; const amount = window.pdfjsLib ? ((await getInvoiceAmounts(file))[0] || "") : ""; addInvoiceToItem(item, file, amount); markDirtyAndSave(); setStatus(amount ? `已追加发票 PDF：${file.name}，识别金额 ${amount}。该行当前共 ${invoiceEntries(item).length} 张发票。刷新后需重新上传原 PDF 才能合并导出。` : `已追加发票 PDF：${file.name}。该行当前共 ${invoiceEntries(item).length} 张发票。刷新后需重新上传原 PDF 才能合并导出。`); renderTable(); }
+async function updateInvoiceFile(id, file) {
+  if (!file) return;
+  const item = items.find((entry) => entry.id === id);
+  if (!item) return;
+  const batchId = currentBatchId;
+  const restoringAttachment = invoiceEntries(item).length > 0;
+  let entry = {};
+  if (window.pdfjsLib) {
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
+    try { entry = await readBatchInvoice(file); } catch (error) { console.warn("发票字段识别失败", error); }
+  }
+  if (batchId !== currentBatchId || !items.includes(item)) return;
+  addInvoiceToItem(item, file, entry.amount || "");
+  const filled = applyInvoiceMetadata(item, entry, { category: !restoringAttachment });
+  renderAll();
+  markDirtyAndSave();
+  setStatus(`已附上 ${file.name}（共 ${invoiceEntries(item).length} 张）。${entry.amount ? `发票金额 ${entry.amount}。` : "发票金额待核对。"}${filled ? `已补开票日期 ${entry.date}。` : !item.date ? "明细日期待核对。" : ""}`);
+}
+
 async function openInvoicePreview(id, invoiceIndex = 0) {
   const item = items.find((entry) => entry.id === id);
   const entries = invoiceEntries(item || {});
@@ -2744,7 +2900,7 @@ function removeScreenshot(id) { const item = items.find((entry) => entry.id === 
 async function addScreenshotToItem(id, file) { if (!file) return; const item = items.find((entry) => entry.id === id); if (!item) return; item.imageUrl = await imageFileToDraftDataUrl(file); item.screenshotPreviewUrl = item.imageUrl; item.fileName = file.name; item.rawText = ""; item.source = item.source === "微信Excel" ? item.source : "付款截图"; item._manualScreenshotPreview = true; item._wechatPreviewKey = ""; try { const images = await prepareImageForOcr(file); const recognized = await recognizePaymentImage(images, file.name); item.rawText = recognized.text; const parsedPreview = parsePaymentText(recognized.text, file.name); item.screenshotAmount = parsedPreview.amount || item.screenshotAmount; if (!item.amount && parsedPreview.amount) item.amount = parsedPreview.amount; if (!item.date && parsedPreview.date) item.date = parsedPreview.date; if (!item.description && parsedPreview.description) item.description = parsedPreview.description; if ((!item.category || item.category === "其他费用") && parsedPreview.category) item.category = parsedPreview.category; if ((!item.type || item.type === "其他费用") && parsedPreview.type) item.type = parsedPreview.type; item.screenshotPreviewUrl = await imageFileToAmountPreviewDataUrl(file, selectBestAmountPreviewBox(recognized.amountPreviewCandidates, parsedPreview.amount, images.fullWidth, images.fullHeight), images.fullWidth, images.fullHeight) || item.imageUrl; } catch (error) { console.error(error); } markDirtyAndSave(); setStatus(`已上传截图：${file.name}。请确认金额和说明是否正确。`); renderAll(); }
 function bindDragEvents(root, selector, idAttr, rowSelector) { let dragId = ""; let overId = ""; let dragCategory = ""; const rowId = (row) => row?.dataset?.rowId || row?.dataset?.previewRowId || ""; const clear = () => root.querySelectorAll(".drag-over,.dragging").forEach((row) => row.classList.remove("drag-over", "dragging")); root.querySelectorAll(selector).forEach((handle) => { handle.addEventListener("pointerdown", (event) => { dragId = handle.getAttribute(idAttr); overId = dragId; const row = handle.closest(rowSelector); dragCategory = row?.dataset?.previewCategory || ""; handle.setPointerCapture?.(event.pointerId); row?.classList.add("dragging"); document.body.classList.add("drag-sorting"); event.preventDefault(); }); handle.addEventListener("pointermove", (event) => { if (!dragId) return; const row = document.elementFromPoint(event.clientX, event.clientY)?.closest?.(rowSelector); const targetId = rowId(row); if (!row || !targetId || targetId === overId) return; if (dragCategory && row.dataset.previewCategory !== dragCategory) return; root.querySelectorAll(".drag-over").forEach((entry) => entry.classList.remove("drag-over")); overId = targetId; row.classList.add("drag-over"); }); handle.addEventListener("pointerup", (event) => { handle.releasePointerCapture?.(event.pointerId); if (dragId && overId && dragId !== overId) reorderItems(dragId, overId); dragId = ""; overId = ""; dragCategory = ""; document.body.classList.remove("drag-sorting"); clear(); }); handle.addEventListener("pointercancel", () => { dragId = ""; overId = ""; dragCategory = ""; document.body.classList.remove("drag-sorting"); clear(); }); }); }
 function reorderItems(sourceId, targetId) { const ordered = sortedItems(); const from = ordered.findIndex((item) => item.id === sourceId); const to = ordered.findIndex((item) => item.id === targetId); if (from < 0 || to < 0 || from === to) return; const [moved] = ordered.splice(from, 1); ordered.splice(to, 0, moved); manualSortActive = true; applySortOrder(ordered); markDirtyAndSave(); setStatus("已调整明细顺序，待确认明细、报销单预览和导出会按当前顺序排列。"); renderAll(); }
-function updateItem(id, field, value) { const item = items.find((entry) => entry.id === id); if (!item) return; item[field] = value; markDirtyAndSave(); if (field === "date" || field === "category") renderAll(); else { renderSummary(); renderReportPreview(); } }
+function updateItem(id, field, value) { const item = items.find((entry) => entry.id === id); if (!item) return; if (field === "date" && item.date !== value) { item.dateEdited = true; item.dateSource = ""; } if ((field === "category" || field === "type") && item[field] !== value) item.expenseEdited = true; item[field] = value; markDirtyAndSave(); if (field === "date" || field === "category") renderAll(); else { renderSummary(); renderReportPreview(); refreshDetailReview(); } }
 function getTotals() { return categories.map((category) => { const matched = items.filter((item) => item.category === category); return { category, amount: sumAmount(matched), count: matched.length }; }); }
 function renderSummary() { const totals = getTotals(); $("#totalAmount").textContent = sumAmount(items).toFixed(2); $("#summaryCards").innerHTML = totals.map((item) => `<div class="summary-card"><span>${item.category}</span><small>${item.count} 条</small><strong>${item.amount.toFixed(2)}</strong></div>`).join(""); }
 function renderReportPreview() { const preview = $("#reportPreview"); preview.innerHTML = `<div class="report-block"><h3>报销汇总</h3><table><tbody><tr><th>关联项目编号</th><td>${escapeHtml($("#projectInput").value)}</td><th>报销人</th><td>${escapeHtml($("#personInput").value)}</td></tr><tr><th>合计</th><td>${sumAmount(items).toFixed(2)}</td><th>明细条数</th><td>${items.length}</td></tr></tbody></table></div>` + categories.map(reportBlock).join(""); bindReportPreviewSortEvents(preview); }

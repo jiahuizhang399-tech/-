@@ -94,7 +94,17 @@
     @media(max-width:1120px){body .top-work .upload-panel{grid-template-columns:repeat(2,minmax(0,1fr))!important}.upload-panel .drop-zone{min-height:138px!important}}
     @media(max-width:480px){.upload-panel .drop-zone{min-height:146px!important;padding:10px 8px}.upload-panel .drop-copy strong{font-size:14px}.upload-panel .drop-copy span{font-size:12px}}
   </style>
-  <script defer src="app.js?v=local-v2-rapidocr-59"></script>
+  <style>
+    .detail-head{flex-wrap:wrap;gap:10px 16px}.detail-head h2{white-space:nowrap}
+    .detail-head .detail-search{flex:1 1 285px;min-width:0}.detail-head .detail-search input{min-width:0}
+    .detail-head .detail-search button{flex:none;white-space:nowrap}
+    .detail-head .actions{flex-wrap:wrap}.detail-review{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:0 0 12px;padding:8px 10px;background:#f0f7f5;border-radius:10px;color:#21484b;font-size:13px}
+    .detail-review label{display:flex;align-items:center;gap:6px}.detail-review select{font:inherit;color:inherit;background:white;border:1px solid #b9d2ce;border-radius:7px;padding:5px;max-width:100%}
+    .detail-review-summary{font-weight:650}.detail-review-status:not(:empty){flex:1 1 100%;overflow-wrap:anywhere}
+    body #itemsTable input[type=date].needs-check{border-color:#c38338!important;background:#fff5e5!important}.date-review-note{display:block;color:#86501b;font-size:10px;margin:3px 0 0}
+    @media(max-width:900px){.date-review-note{display:none}}
+  </style>
+  <script defer src="app.js?v=local-v2-rapidocr-60"></script>
 </head>
 <body>
   <main class="shell">
@@ -179,7 +189,13 @@
 
     <section class="grid two">
       <section class="panel">
-        <div class="section-head"><h2>待确认明细</h2><div class="detail-search"><input id="detailSearchInput" type="search" placeholder="搜索明细文字/金额/日期"><button class="ghost" id="detailSearchBtn" type="button">搜索</button></div><div class="actions"><button class="ghost" id="linkInvoiceFolderBtn" type="button">重连发票文件夹</button><button class="ghost" id="saveDraftBtn">保存状态</button><button class="ghost" id="restoreDraftBtn">恢复状态</button><button class="ghost" id="clearDraftBtn">清空草稿</button><button class="ghost" id="addItemBtn">新增明细</button><button class="ghost" id="clearBtn">清空明细</button></div></div>
+        <div class="section-head detail-head"><h2>待确认明细</h2><div class="detail-search"><input id="detailSearchInput" type="search" aria-label="搜索明细" placeholder="搜索明细文字/金额/日期"><button class="ghost" id="detailSearchBtn" type="button">搜索</button></div><div class="actions"><button class="ghost" id="linkInvoiceFolderBtn" type="button">重连发票文件夹</button><button class="ghost" id="saveDraftBtn">保存状态</button><button class="ghost" id="restoreDraftBtn">恢复状态</button><button class="ghost" id="clearDraftBtn">清空草稿</button><button class="ghost" id="addItemBtn">新增明细</button><button class="ghost" id="clearBtn">清空明细</button></div></div>
+        <div class="detail-review">
+          <span id="detailReviewSummary" class="detail-review-summary" aria-live="polite"></span>
+          <label>复核筛选<select id="detailReviewFilter"><option value="all">全部明细</option><option value="date">只看缺日期</option><option value="amount">只看缺金额</option><option value="invoice">只看无发票</option></select></label>
+          <button class="ghost" id="repairInvoiceDatesBtn" type="button" title="只补单张发票明细的空日期；如 PDF 未连接，请先重连或重传">从发票补日期</button>
+          <span class="detail-review-status" id="invoiceDateRepairStatus" role="status"></span>
+        </div>
         <div class="table-wrap"><table id="itemsTable"><thead><tr><th>日期</th><th>类别</th><th>类型</th><th>金额</th><th>说明</th><th>是否有发票</th><th>发票</th><th>截图</th><th></th></tr></thead><tbody></tbody></table></div>
       </section>
     </section>
