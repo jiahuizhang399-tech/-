@@ -163,5 +163,102 @@
   <div class="image-viewer" id="imageViewer" aria-hidden="true"><button class="viewer-close" id="viewerClose" type="button">关闭</button><img id="viewerImage" alt="截图大图预览"><div class="viewer-caption" id="viewerCaption"></div></div>
   <div class="text-viewer" id="textViewer" aria-hidden="true"><div class="text-modal"><button class="viewer-close" id="textClose" type="button">关闭</button><h3>OCR 识别原文</h3><pre id="rawText"></pre></div></div>
   <div class="pdf-viewer" id="pdfViewer" aria-hidden="true"><div class="pdf-modal"><div class="pdf-bar"><strong id="pdfViewerTitle">发票 PDF 预览</strong><button class="viewer-close" id="pdfClose" type="button">关闭</button></div><div class="pdf-pages" id="pdfPages" role="document" aria-label="发票 PDF 预览"></div></div></div>
+
+  <style id="invoice-preview-visible">
+    body #itemsTable tbody td:nth-child(7) .invoice-cell.has-invoice,
+    body #itemsTable tbody tr[data-row-id]>td:nth-child(7) .invoice-cell.has-invoice,
+    body #itemsTable tbody td:nth-child(7) .invoice-cell.invoice-needs-reupload,
+    body #itemsTable tbody tr[data-row-id]>td:nth-child(7) .invoice-cell.invoice-needs-reupload {
+      display: grid !important;
+      grid-template-columns: auto auto minmax(0, 1fr) !important;
+      grid-template-rows: 32px 34px 20px !important;
+      height: auto !important;
+      min-height: 96px !important;
+      max-height: none !important;
+      overflow: visible !important;
+      align-content: start !important;
+    }
+    body #itemsTable tbody td:nth-child(7) .invoice-files {
+      grid-column: 1 / -1 !important;
+      grid-row: 2 !important;
+      display: flex !important;
+      flex-direction: column !important;
+      align-items: stretch !important;
+      width: 100% !important;
+      min-width: 0 !important;
+      max-width: 100% !important;
+      height: auto !important;
+      min-height: 32px !important;
+      max-height: none !important;
+      position: static !important;
+    }
+    body #itemsTable tbody td:nth-child(7) .invoice-cell.has-invoice .invoice-file,
+    body #itemsTable tbody td:nth-child(7) .invoice-cell.invoice-needs-reupload .invoice-file-note,
+    body #itemsTable tbody tr[data-row-id]>td:nth-child(7) .invoice-cell.has-invoice .invoice-file,
+    body #itemsTable tbody tr[data-row-id]>td:nth-child(7) .invoice-cell.invoice-needs-reupload .invoice-file-note {
+      position: static !important;
+      grid-column: auto !important;
+      grid-row: auto !important;
+      display: flex !important;
+      align-items: center !important;
+      justify-content: flex-start !important;
+      gap: 6px !important;
+      box-sizing: border-box !important;
+      width: 100% !important;
+      min-width: 0 !important;
+      max-width: 100% !important;
+      height: 32px !important;
+      min-height: 32px !important;
+      max-height: 32px !important;
+      margin: 0 !important;
+      padding: 0 6px !important;
+      overflow: hidden !important;
+      text-align: left !important;
+      text-decoration: none !important;
+      white-space: nowrap !important;
+      line-height: 32px !important;
+      background: #f3faf8 !important;
+      border: 1px solid #b7d5cf !important;
+      border-radius: 8px !important;
+      color: #0f5b63 !important;
+    }
+    body #itemsTable .invoice-preview-label {
+      flex: 0 0 auto !important;
+      display: inline-flex !important;
+      align-items: center !important;
+      justify-content: center !important;
+      height: 22px !important;
+      min-width: 40px !important;
+      padding: 0 8px !important;
+      border-radius: 999px !important;
+      background: #0f5b63 !important;
+      color: #fff !important;
+      font-size: 12px !important;
+      font-weight: 700 !important;
+      line-height: 22px !important;
+    }
+    body #itemsTable .invoice-preview-name {
+      min-width: 0 !important;
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+      white-space: nowrap !important;
+      color: #0f5b63 !important;
+      font-size: 12px !important;
+      font-weight: 700 !important;
+      line-height: 32px !important;
+    }
+    body #itemsTable tbody td:nth-child(7) .invoice-cell.has-invoice .invoice-amount,
+    body #itemsTable tbody td:nth-child(7) .invoice-cell.invoice-needs-reupload .invoice-amount,
+    body #itemsTable tbody tr[data-row-id]>td:nth-child(7) .invoice-cell.has-invoice .invoice-amount {
+      position: static !important;
+      grid-column: 1 / -1 !important;
+      grid-row: 3 !important;
+      width: 100% !important;
+      height: 20px !important;
+      min-height: 20px !important;
+      max-height: 20px !important;
+      line-height: 20px !important;
+    }
+  </style>
 </body>
 </html>

@@ -25,7 +25,7 @@ let manualSortActive = false;
 let detailSearchKeyword = "";
 let refreshingWechatPreview = false;
 let wechatLongOcrRunning = false;
-const APP_VERSION = "local-v2-rapidocr-58";
+const APP_VERSION = "local-v2-rapidocr-57";
 const legacyDraftKey = draftKey;
 const batchDraftPrefix = "reimbursement-draft-v2:batch:";
 const batchRegistryKey = "reimbursement-batch-registry-v1";
@@ -2201,8 +2201,11 @@ function canvasToBlob(canvas, fallback) { return new Promise((resolve) => canvas
 async function getInvoiceAmounts(file) {
   let pdfText = "";
   try { pdfText = await readPdfText(file); } catch (error) { console.error(error); }
-  const textAmounts = guessInvoiceAmounts(pdfText);
+  const textAmounts = guessInvoiceAmounts(`${pdfText}\n${file.name}`);
   if (textAmounts.length) return textAmounts;
+  const fileNameAmount = findInvoiceFileNameAmount(file.name);
+  if (fileNameAmount) return [fileNameAmount.toFixed(2)];
+
   const regionAmount = await readInvoiceTotalRegion(file);
   return regionAmount ? [regionAmount.toFixed(2)] : [];
 }
@@ -2230,49 +2233,103 @@ async function readInvoiceTotalRegion(file) {
     const blob = await canvasToBlob(crop, new Blob());
     const result = await Tesseract.recognize(blob, "chi_sim+eng");
     const text = result.data.text || "";
-    const amount = findInvoiceTotalAmount(text);
+    const amount = findInvoiceRegionAmount(text) || findInvoiceTotalAmount(normalizeInvoiceAmountText(text));
     if (amount) return amount;
+  }
+  return 0;
+}
+
+function findInvoiceRegionAmount(text) {
+  const normalized = normalizeText(text)
+    .replace(/小\s*写/g, "小写")
+    .replace(/(\d)\s+(?=\d)/g, "$1")
+    .replace(/([¥￥])\s+(?=\d)/g, "$1")
+    .replace(/(\d)\s*([.,])\s*(?=\d)/g, "$1.")
+    .replace(/(\d)\s*([.,])\s*(\d{2})(?!\d)/g, "$1.$3");
+  const patterns = [/小写[\s\S]{0,20}[¥￥]?\s*(\d{1,5}\.\d{2})/, /[¥￥]\s*(\d{1,5}\.\d{2})/];
+  for (const pattern of patterns) {
+    const amount = normalizeAmount((normalized.match(pattern) || [])[1]);
+    if (validInvoiceAmount(amount)) return amount;
   }
   return 0;
 }
 
 function validInvoiceAmount(amount) { return amount > 0 && amount <= 100000; }
 function guessInvoiceAmounts(text) {
-  const total = findInvoiceTotalAmount(text);
-  return total ? [total.toFixed(2)] : [];
+  const t = normalizeInvoiceAmountText(text);
+  const invoiceTotal = findInvoiceTotalAmount(t);
+  if (invoiceTotal) return [invoiceTotal.toFixed(2)];
+
+  const fileNameAmount = findInvoiceFileNameAmount(t);
+  if (fileNameAmount) return [fileNameAmount.toFixed(2)];
+
+  return [];
 }
 
 function findInvoiceTotalAmount(text) {
-  const t = normalizeInvoiceAmountText(text);
-  // Accept a numeric amount only immediately after an explicit total label.
-  // Bare 合计、金额 and currency tokens can all refer to tax or net amounts.
-  const amount = '[（(]?[）)]?\\s*[:：]?[ \\t]*[¥￥]?[ \\t]*(\\d{1,6}(?:\\.\\d{1,2})?)(?![\\d.,%％])';
-  const pick = (pattern) => [...new Set([...t.matchAll(pattern)].map(m => normalizeAmount(m[1])).filter(validInvoiceAmount))];
-  const lower = pick(new RegExp('(?:[（(]小写[）)]|合计小写|(?:^|\\s)小写)' + amount, 'g'));
-  if (lower.length) return lower.length === 1 ? lower[0] : 0;
-  const totals = pick(new RegExp('(?:价税合计|税价合计|消费合计|付款合计|发票金额)' + amount, 'g'));
-  if (totals.length) return totals.length === 1 ? totals[0] : 0;
-  // PDF text layers can separate both labels from the values. The formal
-  // uppercase RMB total is independent evidence; never pick a nearby number.
-  if (!/(?:价税合计|税价合计)/.test(t)) return 0;
-  const spelled = [...t.matchAll(/([零〇壹贰叁肆伍陆柒捌玖拾佰仟万]+)[圆元](?:整|正|[零〇]?(?:[壹贰叁肆伍陆柒捌玖]角(?:[壹贰叁肆伍陆柒捌玖]分)?|[壹贰叁肆伍陆柒捌玖]分))/g)];
-  const digits = '零壹贰叁肆伍陆柒捌玖';
-  const values = [...new Set(spelled.map(([full, whole]) => {
-    let group = 0, total = 0, digit = 0;
-    for (const c of whole.replace(/〇/g, '零')) {
-      if (digits.includes(c)) digit = digits.indexOf(c);
-      else if (c === '万') { total += (group + digit) * 10000; group = digit = 0; }
-      else { group += (digit || 1) * ({拾:10, 佰:100, 仟:1000}[c] || 0); digit = 0; }
+  const windows = [];
+  for (const keyword of ["价税合计", "税价合计", "消费合计", "付款合计", "合计小写", "小写", "发票金额"]) {
+    let index = text.indexOf(keyword);
+    while (index >= 0) {
+      windows.push(text.slice(Math.max(0, index - 120), index + 520));
+      index = text.indexOf(keyword, index + keyword.length);
     }
-    const fraction = unit => { const m = full.match(new RegExp('([壹贰叁肆伍陆柒捌玖])' + unit)); return m ? digits.indexOf(m[1]) : 0; };
-    return (Math.round((total + group + digit) * 100) + fraction('角') * 10 + fraction('分')) / 100;
-  }).filter(validInvoiceAmount))];
-  return values.length === 1 ? values[0] : 0;
+  }
+
+  for (const windowText of windows) {
+    const precisePatterns = [
+      /[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]{2,}\s*[¥￥]\s*(\d{1,6}(?:\.\d{1,2})?)/,
+      /(?:价税合计|税价合计)[\s\S]{0,360}[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]{2,}\s*[¥￥]\s*(\d{1,6}(?:\.\d{1,2})?)/,
+      /(?:价税合计|税价合计)[\s\S]{0,260}[（(]\s*小写\s*[）)]\s*[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
+      /[（(]\s*小写\s*[）)]\s*[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
+    ];
+    for (const pattern of precisePatterns) {
+      const match = windowText.match(pattern);
+      const amount = normalizeAmount(match && match[1]);
+      if (validInvoiceAmount(amount)) return amount;
+    }
+  }
+
+  const patterns = [
+    /[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]+\s*[¥￥]?\s*(\d{1,5}\.\d{2})/,
+    /(\d{1,5}\.\d{2})\s*[¥￥]?\s*[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]+/,
+    /(?:消费合计|付款合计|价税合计|税价合计|合计小写|小写)[^\d¥￥]{0,24}[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
+    /(?:价税合计|税价合计|合计小写|小写)[\s\S]{0,120}[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)/,
+    /[¥￥]\s*(\d{1,5}\.\d{2})/,
+    /(?:合计|总计|金额)[^\d¥￥]{0,30}[¥￥]?\s*(\d{1,5}\.\d{2})/,
+  ];
+
+  for (const windowText of windows) {
+    for (const pattern of patterns) {
+      const match = windowText.match(pattern);
+      const amount = normalizeAmount(match && match[1]);
+      if (/税率|单价|数量/.test(windowText.slice(Math.max(0, (match?.index || 0) - 20), (match?.index || 0) + 40))) continue;
+      if (validInvoiceAmount(amount)) return amount;
+    }
+  }
+  return 0;
 }
 
+function findInvoiceFileNameAmount(text) {
+  const name = String(text || "").split(/[\\/]/).pop();
+  const patterns = [
+    /发票金额\s*(\d{1,6}(?:\.\d{1,2})?)\s*(?:元|圆)?/,
+    /_(\d{1,6}(?:\.\d{1,2})?)\s*(?:元|圆)?_/,
+    /\+(\d{1,6}(?:\.\d{1,2})?)\s*元/,
+    /^(\d{1,6}(?:\.\d{1,2})?)\s*(?:[（(]\s*\d+\s*[）)])?\.pdf$/i,
+    /^(\d{1,6}(?:\.\d{1,2})?)[\u4e00-\u9fa5]/,
+  ];
+  for (const pattern of patterns) {
+    const match = name.match(pattern);
+    const amount = normalizeAmount(match && match[1]);
+    if (validInvoiceAmount(amount)) return amount;
+  }
+  return 0;
+}
 function normalizeInvoiceAmountText(text) {
   return normalizeText(text)
     .replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, "$1")
+    .replace(/(\d)\s+(?=\d)/g, "$1")
     .replace(/(\d),(?=\d{3}(?:\D|$))/g, "$1")
     .replace(/([¥￥])\s+(?=\d)/g, "$1")
     .replace(/(\d)\s*([.,])\s*(?=\d)/g, "$1.")
@@ -2575,7 +2632,7 @@ function detailSearchText(item, keyword = "") { const visibleText = normalizeTex
 function bindTableEvents() { tableBody.querySelectorAll("input,select,textarea").forEach((control) => { const handler = (event) => { updateItem(event.target.dataset.id, event.target.dataset.field, event.target.value); if (event.target.dataset.field === "amount") event.target.classList.toggle("needs-check", !event.target.value); }; control.addEventListener("input", handler); control.addEventListener("change", handler); }); tableBody.querySelectorAll("[data-delete]").forEach((button) => button.addEventListener("click", () => { const item = items.find((entry) => entry.id === button.dataset.delete); if (item) revokeInvoiceUrl(item); items = items.filter((entry) => entry.id !== button.dataset.delete); markDirtyAndSave(); renderAll(); })); tableBody.querySelectorAll("[data-preview]").forEach((button) => button.addEventListener("click", () => openImageViewer(button.dataset.preview))); tableBody.querySelectorAll("[data-remove-screenshot]").forEach((button) => button.addEventListener("click", () => removeScreenshot(button.dataset.removeScreenshot))); tableBody.querySelectorAll("[data-screenshot-add]").forEach((input) => input.addEventListener("change", (event) => addScreenshotToItem(input.dataset.screenshotAdd, event.target.files[0]))); tableBody.querySelectorAll("[data-invoice-preview]").forEach((button) => button.addEventListener("click", () => openInvoicePreview(button.dataset.invoicePreview, button.dataset.invoicePreviewIndex))); tableBody.querySelectorAll("[data-invoice-file]").forEach((input) => input.addEventListener("change", (event) => updateInvoiceFile(input.dataset.invoiceFile, event.target.files[0]))); tableBody.querySelectorAll("[data-remove-invoice]").forEach((button) => button.addEventListener("click", () => removeInvoiceFile(button.dataset.removeInvoice))); bindDragEvents(tableBody, "[data-drag-handle]", "data-drag-handle", "tr[data-row-id]"); }
 function categorySelect(item) { return `<select data-id="${item.id}" data-field="category">${categories.map((c) => `<option ${item.category === c ? "selected" : ""}>${c}</option>`).join("")}</select>`; }
 function screenshotCell(item) { return item.imageUrl ? `<div class="screenshot-cell"><button class="thumb-button" type="button" data-preview="${item.id}"><img class="thumb" src="${item.screenshotPreviewUrl || item.imageUrl}" alt="${escapeHtml(item.fileName)}"></button><button class="screenshot-remove" type="button" data-remove-screenshot="${item.id}" title="删除付款截图" aria-label="删除付款截图">×</button></div>` : `<label class="thumb-empty">${item.source === "微信Excel" ? "待补完整截图" : "点击上传"}<input type="file" accept="image/*" data-screenshot-add="${item.id}" hidden></label>`; }
-function invoiceFileButtons(item, entries) { return `<div class="invoice-files">${entries.map((entry, index) => { const name = escapeHtml(entry.name || `发票${index + 1}`); return entry.url || entry.file ? `<button class="invoice-file" type="button" data-invoice-preview="${item.id}" data-invoice-preview-index="${index}" title="预览 ${name}">${name}</button>` : `<span class="invoice-file invoice-file-note" title="${name}">${name}</span>`; }).join("")}</div>`; }
+function invoiceFileButtons(item, entries) { return `<div class="invoice-files">${entries.map((entry, index) => { const name = escapeHtml(entry.name || `发票${index + 1}`); return entry.url || entry.file ? `<button class="invoice-file" type="button" data-invoice-preview="${item.id}" data-invoice-preview-index="${index}" title="预览 ${name}"><span class="invoice-preview-label">预览</span><span class="invoice-preview-name">${name}</span></button>` : `<span class="invoice-file invoice-file-note" title="${name}">${name}</span>`; }).join("")}</div>`; }
 function invoiceCell(item) { const entries = invoiceEntries(item); const hasUploaded = entries.some((entry) => entry.url); const restoredOnly = entries.length && !hasUploaded; const amounts = entries.map((entry) => entry.amount).filter(Boolean).join("、"); const files = invoiceFileButtons(item, entries); return `<div class="invoice-cell ${hasUploaded ? "has-invoice" : restoredOnly ? "invoice-needs-reupload" : "no-invoice"}">${hasUploaded ? `<label class="invoice-upload" title="继续上传第2张/更多发票">+<input type="file" accept="application/pdf,.pdf" data-invoice-file="${item.id}"></label><button class="invoice-remove" type="button" data-remove-invoice="${item.id}">删发票</button>${files}${amounts ? `<span class="invoice-amount">发票金额：${escapeHtml(amounts)}</span>` : ""}` : restoredOnly ? `<label class="invoice-upload">重传<input type="file" accept="application/pdf,.pdf" data-invoice-file="${item.id}"></label><button class="invoice-remove" type="button" data-remove-invoice="${item.id}">删记录</button>${files}<span class="invoice-amount">需重传 PDF 才能预览</span>` : `<label class="invoice-upload">PDF<input type="file" accept="application/pdf,.pdf" data-invoice-file="${item.id}"></label><span class="invoice-empty">未上传 PDF</span>`}</div>`; }
 async function updateInvoiceFile(id, file) { if (!file) return; const item = items.find((entry) => entry.id === id); if (!item) return; const amount = window.pdfjsLib ? ((await getInvoiceAmounts(file))[0] || "") : ""; addInvoiceToItem(item, file, amount); markDirtyAndSave(); setStatus(amount ? `已追加发票 PDF：${file.name}，识别金额 ${amount}。该行当前共 ${invoiceEntries(item).length} 张发票。刷新后需重新上传原 PDF 才能合并导出。` : `已追加发票 PDF：${file.name}。该行当前共 ${invoiceEntries(item).length} 张发票。刷新后需重新上传原 PDF 才能合并导出。`); renderTable(); }
 async function openInvoicePreview(id, invoiceIndex = 0) {
